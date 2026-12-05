@@ -121,6 +121,8 @@ RMS 等于向量的 L2 长度除以 $\sqrt n$。最后乘 $\sqrt n$ 使保留行
 
 ### moth-112m 与论文的差异会改动哪些数
 
+社区实现的逐步推导把 `step()` 的四个阶段写成公式，并用四行数据演示两种平均方式怎样决定同一条更新的去留。[moth-112m 四步公式对照](SINKHORN_MOTH_112M.md)
+
 | 细节 | DeepSeek-V4.1 预训练规格 | moth-112m 所给文件 |
 | --- | --- | --- |
 | 动量与修正 | Nesterov，$\beta=0.95$，$\gamma=0.18$ | 同样取值。`buf.lerp_(grad,1-β)` 得 $M_t$，`grad.lerp(buf,β)` 得 $A$ |
