@@ -69,6 +69,28 @@ $$
 
 moth-112m 在乘有效学习率之前就把**更新方向**转成权重精度。同一组输入和超参数下，两种舍入位置也可能产生不同的 BF16 权重。论文伪代码给出的是数学减法。实际分块归约或融合乘加还可能带来细小的 FP32 差异。[整表参考实现第 91–99 行](https://gitcode.com/sparse/FSDPTurbo/blob/88f08ed420807728a416ca244fc574ed3fc3960b/fsdp_turbo/ops/engram_sinkhorn/reference.py#L91) · [moth-112m 写回](https://huggingface.co/darioooooo0o/moth-112m/blob/dc6641cfe6ee0fac393f8ab90ddf20c912dd2cf2/code/tiny_agent/optim.py#L96)
 
+### 精度对照：哪些数以 FP32 计算，哪个数先转成 BF16
+
+| 数据或计算 | moth-112m | FSDPTurbo 同事版 |
+| --- | --- | --- |
+| 输入梯度 | 取得 `p.grad` 后用 `.float()` 转为 FP32 | 接受 BF16 或 FP32 梯度，计算前转为 FP32 |
+| 跨步保存的动量 | 创建 FP32 的 `buf` | 要求传入的动量张量为 FP32，更新后继续以 FP32 保存 |
+| 候选方向、范数、均值、归一化 | FP32，屏蔽条件是布尔值 | 同样用 FP32。跨卡列平方和与行长度总和也是 FP32，有效行数用整数累计 |
+| BF16 权重写回 | 将乘过 $\sqrt n$ 的方向转为 BF16，再用 `add_` 更新 BF16 权重 | 旧权重升到 FP32，在 FP32 中减去缩放后的方向，再把新值写回 BF16 权重 |
+
+读取一个已经存成 BF16 的数再转成 FP32，只是让接下来的计算拥有更高精度；以前写入 BF16 时丢掉的数字无法恢复。两种实现都可以把权重本身存成 FP32；此时提前转成权重精度这一步不会损失方向的精度。[社区动量及写回](https://huggingface.co/darioooooo0o/moth-112m/blob/dc6641cfe6ee0fac393f8ab90ddf20c912dd2cf2/code/tiny_agent/optim.py#L78) · [同事版输入约定](https://gitcode.com/sparse/FSDPTurbo/blob/88f08ed420807728a416ca244fc574ed3fc3960b/fsdp_turbo/ops/engram_sinkhorn/reference.py#L36) · [Triton 权重写回](https://gitcode.com/sparse/FSDPTurbo/blob/88f08ed420807728a416ca244fc574ed3fc3960b/fsdp_turbo/ops/engram_sinkhorn/engram_sinkhorn_triton.py#L119)
+
+**只看一个权重元素。** 为了单独看舍入，假设两边前面算出的方向相同。取旧权重 $w=0.5$，有效学习率 $\gamma\eta=0.5$，已经乘过 $\sqrt n$ 的方向分量为 $d=1+1/512$。这些数只用于演算。在 1 的上方，相邻的两个 BF16 数是 $1$ 和 $1+1/128$，因此把 $d$ 存为 BF16 会得到 1。
+
+$$
+\begin{aligned}
+w_{\mathrm{moth}} &= 0.5-0.5\times 1 = 0,\\
+w_{\mathrm{FSDPTurbo}} &= 0.5-0.5\times(1+1/512) = -1/1024.
+\end{aligned}
+$$
+
+最后的 $-1/1024$ 本身能被 BF16 精确表示，所以同事版写回后仍保留这个小差值。这个例子中，两个结果都存进 BF16，差别来自**在减法之前舍入方向，还是在减法之后舍入新权重**。
+
 **同事的算子内部没有自动乘 5。** 若基础学习率是 0.001，要复现论文的 Engram 参数组设置，应传入 `lr=0.005`。乘到已经包含 $\sqrt n$ 的更新方向上的系数便是 $0.18\times0.005=0.0009$。如果直接用分支默认的 `lr=0.001`，这个系数是 0.00018。完整复现论文预训练的数学配方，还应显式传入 $\beta=0.95,\ \tau=0.001,\ K=11,\ \varepsilon=10^{-20},\ \gamma=0.18$。[分支配方](https://gitcode.com/sparse/FSDPTurbo/blob/88f08ed420807728a416ca244fc574ed3fc3960b/fsdp_turbo/ops/engram_sinkhorn/recipe.py) · [论文预训练设置](https://arxiv.org/html/2609.19969v1#S4.SS2.SSS2)
 
 ## 验证报告验证的是哪套公式
