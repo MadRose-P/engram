@@ -102,6 +102,8 @@ RMS 等于向量的 L2 长度除以 $\sqrt n$。最后乘 $\sqrt n$ 使保留行
 
 ## 4. 官方、个人和第三方实现怎么读
 
+同事在 FSDPTurbo 中实现了支持昇腾和主机卸载的行分片更新。与下面的 moth-112m 相比，两者在掩码分母、动量系数和 BF16 写回处均有区别。[同事分支四步公式与验证报告对照](SINKHORN_FSDPTURBO.md)
+
 | 来源与本地版本 | 从哪里开始读 | 它覆盖的范围 |
 | --- | --- | --- |
 | DeepSeek TileKernels，源码快照 `370fc7fc` | [PyTorch 参考](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/torch/engram.py) · [四个子算子的入口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py) · [昇腾实现](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py) | 分别对照动量、单轮归一化、列统计和最后的方向。掩码口径、跨进程归约及最终权重写回要在完整更新里接起来。[官方固定版本](https://github.com/deepseek-ai/TileKernels/tree/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram) |
