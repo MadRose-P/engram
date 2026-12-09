@@ -2,6 +2,28 @@
 
 **要比较两种优化器哪一种让模型学得更好，需要让带 Engram 的模型真正训练多步。要验证算子算得对、搬运有多贵，可以只运行一个表分片。** 这两组实验可以分别放大主干和表。这里把“10T”按最终模型的总参数规模理解；Engram 占多少、每表多宽、每个进程负责多少行，仍需以目标配置为准。
 
+## 选哪条设备基线
+
+**外部实现首选 DeepSeek 官方 TileKernels，完整 DDR 更新的性能基线选同机、同存储方式的 NPU 实现。** 截至 2026-12-09，核查到的官方 Engram 接口包含动量更新、行归一化与列统计、设备内列归约、最终方向缩放，同时有 CUDA 和昇腾实现。官方给出了与 PyTorch 参考逐项比较的测试。用它比较完整优化器时，调用端还要实现全表阈值、按行分片的跨卡求和、迭代调度、量化及学习率写回。报告中应标明这层由谁实现。官方动量核接受 BF16/FP32 梯度，单位 scale 的 FP8 DDR 输入需要显式适配。另有外部使用者公开记录了在 SM120 上运行官方测试时的限制，可据此区分公开使用记录和已验证的硬件范围。[DeepSeek 接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py) · [官方测试](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py) · [外部 GPU 测试记录](https://github.com/deepseek-ai/TileKernels/issues/36)
+
+**NVIDIA NeMo 的 `sinkhorn_balance` 可作为第二份独立数值参考。** 输入给它的是已经算好的二维候选方向。它完成小行屏蔽、交替归一化和按列数平方根缩放。实现保留输入设备，测试支持 CUDA，并接受自定义阈值和轮数。moth 系列作者也有 Intel GPU 训练记录，但采用了排除零行的均值等配方差异，适合作为算法变体对照。[NVIDIA 文档](https://docs.nvidia.com/nemo/emerging-optimizers/latest/apidocs/orthogonalized-optimizers.html) · [NVIDIA CPU/CUDA 测试](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/0e4fbc3bef78ac8845e792561ca377df79be77d2/tests/test_sinkhorn.py) · [个人训练记录](https://huggingface.co/darioooooo0o/tiny-agent-112m)
+
+**同机计时要覆盖相同工作。** 256 列可直接用已验证的同事版作回归基线。对于新的宽度，可以先用同配方的 PyTorch NPU 张量运算组装完整更新。比较前统一迭代次数、阈值、量化规则、每卡逻辑形状、卡数、CPU 核数、W/G/M 存放位置和同步边界。全 DDR 从梯度在 DDR 就绪计到 W/M 写回且可读，报告最慢 rank 的逐步耗时及 P50/P95。设备内核单列计时。跨 CUDA/NPU 的数字反映软硬件组合，同机 A/B 才能量化本次代码改动的收益。[同机已测口径](SINKHORN_LOCAL_VALIDATION.md)
+
+## 168 维、768 维与精度验收
+
+以小验大可以缩减表行数并保留目标宽度。单测用 4,096 行时，一张 768 列的 FP32 矩阵只占 12 MiB，可以在 168、256、768 列分别与同宽整表参考比一次更新、再比连续多步。每个宽度都覆盖真实零行、有历史动量的未命中行、阈值附近的行、物理填充和不等长分片。大行数、命中率和分片拓扑留到吞吐与跨卡通信验证。若用填充把 168 列放入 256 列缓冲，额外 88 列必须屏蔽，最终缩放用逻辑列数的平方根。误用物理宽度会把量化前更新放大约 23.4%。
+
+同事版 FP8 DDR 工作区在入口检查列数等于 256，缩放也使用 256。核对的官方 TileKernels 版本中，昇腾行平衡核及 CUDA 列归约核有列宽整除条件，168 不满足，768 满足这些条件。本次只核对源码。上次实测对应 256 列，官方 768 列和适配后 168 列的实机结果仍待取得。[同事版入口](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L166) · [官方昇腾行核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L95) · [官方 CUDA 列归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_cuda.py#L157)
+
+| 验收问题 | 对照方法 | 看哪个量 |
+|---|---|---|
+| 同一步有没有算对 | 两端读取完全相同的 W、G、旧 M，同配方、同量化规则。先单步，再连续喂入同一串梯度 | 比新 M、掩码、量化前更新和写回 W。记浮点最大绝对误差及相对范数误差、不同掩码行数、FP8 不同字节数。对差异定位到行、列与舍入边界 |
+| 接进训练后何时出现差异 | 两组从同一初始化出发，各自前反向、更新，使用相同批次和顺序 | 短程逐步比权重、状态及 loss。梯度来自写回前的 loss，本次更新要在写回后的固定批次上才能观测 |
+| 改成 FP8 后是否保持训练质量 | 与较高精度基线用相同有效 token 预算、相同评估集，配对多个随机种子 | 比多个检查点和末段的验证集平均 loss，报告配对差及不确定性。事前约定业务可接受的退化幅度。误差区间太宽时记录为证据不足 |
+
+浮点容差要按被测量的精度、归约次序和参考误差设定。在固定路径能逐字节复现时沿用严格比较。阈值比较是离散决策，即使只差一行也应检查该行是否接近阈值。若相同数据、相同训练预算下验证 loss 稳定更低，这是质量上的好结果。若目标是等价替换，仍要核对更新公式是否被改变。判断过拟合则要观察训练 loss 继续下降时，独立验证集上的表现是否持续恶化。
+
 ## 第一次训练先验证接入
 
 本机已有两层、双卡、单张 2,048 行 × 32 列主机表的记录。模型随机初始化，每次只训练一步，处理 Engram 权重的是 ActiveRowAdam。这一步证明了梯度能从模型传到卸载表。现有数据只有四条短对话，词表只有 518 项，不能据此选择 10T 训练配方。带教分支提供合并后的稀疏行梯度；同事版算子接受每个分片已归并、同步、裁剪的稠密梯度，训练入口仍需接入。[带教分支优化器](https://gitcode.com/wangqin01/FSDPTurbo/blob/082a22177e04d77dec789e2552137585151e2da0/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py) · [同事版接口](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/docs/zh/features/engram_sinkhorn.md)
