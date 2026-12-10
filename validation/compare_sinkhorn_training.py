@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import csv
+import math
 from pathlib import Path
 
 import torch
@@ -52,6 +53,8 @@ def build(mesh, seed):
 class Trajectory:
     def __init__(self, mesh, seed, backend, workspace, group, state_dtype=FP8):
         self.group = group
+        self.reference_step = sinkhorn_reference
+        self.direction = None
         self.model, self.table, self.optimizer = build(mesh, seed)
         self.backend = backend
         self.workspace = workspace
@@ -93,10 +96,13 @@ class Trajectory:
                 shards = [torch.empty_like(tensor) for _ in range(dist.get_world_size())]
                 dist.all_gather(shards, tensor)
                 return torch.cat(shards)
-            full_weight, full_momentum, full_keep = sinkhorn_reference(
+            result = self.reference_step(
                 gather(self.weight.view(torch.uint8)).view(self.state_dtype), gather(self.momentum),
                 gather(grad.view(torch.uint8)).view(self.state_dtype), recipe)
+            full_weight, full_momentum, full_keep = result[:3]
             rank = dist.get_rank()
+            if len(result) == 4:
+                self.direction = result[3].chunk(2)[rank]
             self.weight = full_weight.chunk(2)[rank].clone()
             self.momentum = full_momentum.chunk(2)[rank].clone()
             keep = full_keep.chunk(2)[rank]
@@ -135,6 +141,14 @@ def run(args, stack):
             LOCAL_ROWS, torch.device("npu", rank), chunk_rows=128, cpu_threads=1))
     a = Trajectory(mesh, args.seed, "reference", None, dist.group.WORLD,
                    FP8 if args.reference_dtype == "fp8" else torch.bfloat16)
+    if args.reference != "local":
+        from functools import partial
+        from deepseek_sinkhorn_reference import deepseek_step
+
+        if args.reference == "deepseek-npu" and args.backend != "ddr":
+            raise ValueError("deepseek-npu requires the leased DDR run")
+        device = torch.device("npu", rank) if args.reference == "deepseek-npu" else torch.device("cpu")
+        a.reference_step = partial(deepseek_step, device=device, return_direction=args.backend == "ddr")
     b = Trajectory(mesh, args.seed, args.backend, workspace, group)
     train_rng = torch.Generator().manual_seed(8451 + rank)
     validation = batch(torch.Generator().manual_seed(195 + rank))
@@ -143,11 +157,13 @@ def run(args, stack):
     assert initial[0] == initial[1]
     recipe = SinkhornRecipe()
     mismatched_steps = 0
+    within_tolerance = True
     with args.csv.with_name(f"{args.csv.stem}-rank{rank}{args.csv.suffix}").open("w", newline="") as out:
         writer = csv.writer(out)
         writer.writerow(("step", "train_reference", "train_candidate", "eval_reference", "eval_candidate",
                          "weight_diff_bytes", "momentum_max_abs", "mask_diff_rows", "changed_bytes",
-                         "kept_rows", "raw_grad_nonzero", "fp8_grad_nonzero", "grad_diff_elements", "weight_max_abs"))
+                         "kept_rows", "raw_grad_nonzero", "fp8_grad_nonzero", "grad_diff_elements", "weight_max_abs",
+                         "direction_max_abs", "direction_relative_l2"))
         for step in range(1, args.steps + 1):
             ids = batch(train_rng)
             la, _, qa, ma, _ = a.step(ids, recipe)
@@ -159,15 +175,32 @@ def run(args, stack):
             md = (a.momentum - b.momentum).abs().max().item()
             kd = (ma != mb).sum().item()
             gd = (qa.float() != qb.float()).sum().item()
+            direction_max_abs = direction_relative_l2 = None
+            if a.direction is not None:
+                # The pinned DDR implementation leaves the final normalized rows in this buffer.
+                candidate = workspace._direction[:LOCAL_ROWS].cpu() * math.sqrt(WIDTH)
+                difference = candidate - a.direction
+                direction_max_abs = difference.abs().max().item()
+                direction_relative_l2 = (difference.norm() / a.direction.norm().clamp_min(1e-30)).item()
+                if same_dtype:
+                    torch.testing.assert_close(candidate, a.direction, rtol=1e-5, atol=1e-5)
             writer.writerow((step, la, lb, va, vb, wd, md, kd, changed, mb.sum().item(),
-                             gb.count_nonzero().item(), qb.float().count_nonzero().item(), gd, weight_max_abs))
+                             gb.count_nonzero().item(), qb.float().count_nonzero().item(), gd, weight_max_abs,
+                             direction_max_abs, direction_relative_l2))
             out.flush()
             if same_dtype and (wd or md or kd or gd or la != lb or va != vb):
                 mismatched_steps += 1
+            if same_dtype and args.reference != "local":
+                # Require identical discrete outputs and losses, and a bounded FP32 momentum error.
+                within_tolerance &= (wd == kd == gd == 0 and la == lb and va == vb and
+                                     torch.allclose(a.momentum, b.momentum, rtol=2e-6, atol=2e-6))
             assert torch.isfinite(torch.tensor([la, lb, va, vb, md])).all()
     if args.reference_dtype == "fp8":
-        print(f"completed {args.steps} paired steps, exact mismatches={mismatched_steps}", flush=True)
-        assert mismatched_steps == 0
+        if args.reference == "local":
+            assert mismatched_steps == 0
+        else:
+            assert within_tolerance
+        print(f"passed {args.steps} paired steps; steps with any bitwise difference={mismatched_steps}", flush=True)
     else:
         print(f"completed {args.steps} paired steps with different storage dtypes", flush=True)
 
@@ -175,6 +208,7 @@ def run(args, stack):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("eager", "ddr"), default="eager")
+    parser.add_argument("--reference", choices=("local", "deepseek-cpu", "deepseek-npu"), default="local")
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--reference-dtype", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--seed", type=int, default=1541)
