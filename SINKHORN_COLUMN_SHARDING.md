@@ -1,5 +1,7 @@
 # SinkhornMomentum 的官方源码、moth-112m 的使用记录与跨卡列归一化
 
+关于 Flash 的真实表形状、10T 容量估算，以及昇腾从核内累加到跨卡列归约的逐步推导，见[官方实现与 10T 容量分析](SINKHORN_OFFICIAL_IMPLEMENTATION.md)。
+
 ## 1. DeepSeek 公开了哪部分代码
 
 V4.1-Flash 技术报告第 2.5 节 Algorithm 1 给出完整数学更新，从梯度和历史动量一直到新权重。DeepSeek 的 `TileKernels` 仓库有官方 PyTorch 参考、CUDA 和昇腾子算子，以及逐个对照 PyTorch 的测试。本次核查模型发布目录、官方 Engram 仓库和 TileKernels 的公开源码时，未找到把全表掩码、全部行列迭代、跨进程通信和按学习率写回权重串成一次调用的官方训练优化器。在官方仓库里搜索时要找 `engram_sinkhorn`；`mhc/sinkhorn` 用在另一项前向计算。[论文 Algorithm 1](https://arxiv.org/html/2609.19969v1#S2.SS5) · [V4.1 发布目录](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/main) · [原始 Engram 仓库](https://github.com/deepseek-ai/Engram/tree/fb7f84a21f91223715394a33a1dc24bbfb7f788e) · [TileKernels 子算子测试](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py)
