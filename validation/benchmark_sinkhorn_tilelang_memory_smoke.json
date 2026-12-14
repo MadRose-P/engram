@@ -1,0 +1,93 @@
+{
+  "rows_per_rank": 16384,
+  "width": 256,
+  "ranks": 4,
+  "devices": "2,4,5,6",
+  "device": "Ascend950DT_9582",
+  "torch": "2.10.0+cpu",
+  "torch_npu": "2.10.0.post7",
+  "tilelang": "0.1.16",
+  "recipe": [
+    0.95,
+    0.001,
+    1e-20,
+    11
+  ],
+  "weight_dtype": "float8_e4m3fn",
+  "gradient_dtype": "bfloat16",
+  "momentum_dtype": "float32",
+  "masked_input_every_n_rows": 313,
+  "warmup": 1,
+  "samples": 2,
+  "runs": [
+    {
+      "mode": "baseline",
+      "chunk_rows": null,
+      "median_ms": 3.399615,
+      "p95_ms": 4.35985,
+      "raw_ms": [
+        4.35985,
+        2.43938
+      ],
+      "resident_bytes": 29360640,
+      "peak_allocated_bytes": 96751104
+    },
+    {
+      "mode": "chunked_writeback",
+      "chunk_rows": 2048,
+      "median_ms": 2.60683,
+      "p95_ms": 2.72855,
+      "raw_ms": [
+        2.72855,
+        2.48511
+      ],
+      "resident_bytes": 29360640,
+      "peak_allocated_bytes": 67325440,
+      "comparison": {
+        "weight_elements": 16777216,
+        "weight_diff_bytes": 0,
+        "weight_max_abs": 0.0,
+        "mask_diff_rows": 0,
+        "momentum_max_abs": 0.0
+      }
+    },
+    {
+      "mode": "recompute",
+      "chunk_rows": 2048,
+      "median_ms": 9.1405,
+      "p95_ms": 9.19042,
+      "raw_ms": [
+        9.19042,
+        9.09058
+      ],
+      "resident_bytes": 29360640,
+      "peak_allocated_bytes": 52589056,
+      "comparison": {
+        "weight_elements": 16777216,
+        "weight_diff_bytes": 0,
+        "weight_max_abs": 0.0,
+        "mask_diff_rows": 0,
+        "momentum_max_abs": 0.0
+      }
+    },
+    {
+      "mode": "fused_recompute",
+      "chunk_rows": 2048,
+      "median_ms": 8.73935,
+      "p95_ms": 9.26737,
+      "raw_ms": [
+        8.21133,
+        9.26737
+      ],
+      "resident_bytes": 29360640,
+      "peak_allocated_bytes": 52645376,
+      "comparison": {
+        "weight_elements": 16777216,
+        "weight_diff_bytes": 0,
+        "weight_max_abs": 0.0,
+        "mask_diff_rows": 0,
+        "momentum_max_abs": 0.0
+      }
+    }
+  ]
+}

@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 
-def bind_rank():
+def bind_rank(script):
     rank = int(os.environ["LOCAL_RANK"])
     physical = int(os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")[rank])
     topo = subprocess.check_output(["npu-smi", "info", "-t", "topo"], text=True)
@@ -23,27 +23,28 @@ def bind_rank():
     node = nodes[0].name[4:]
     print(f"rank={rank} npu={physical} numa={node} cpus={cores}", flush=True)
     os.execvp("numactl", ["numactl", f"--physcpubind={','.join(map(str, cores))}", f"--membind={node}",
-                          sys.executable, __file__, "--bound", *sys.argv[1:]])
+                          sys.executable, script, "--bound", *sys.argv[1:]])
 
 
-if sys.argv[1:2] != ["--bound"]:
-    bind_rank()
-sys.argv.pop(1)
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["--bound"]:
+        bind_rank(__file__)
+    sys.argv.pop(1)
 
-import torch
-import benchmark_sinkhorn_momentum as benchmark
+    import torch
+    import benchmark_sinkhorn_momentum as benchmark
 
-benchmark._DDR_CPU_THREADS = 4
-if os.environ.get("ENGRAM_BENCH_W_STD") == "0.02":
-    # The upstream benchmark generates W, then M and G. Vary only W before quantization.
-    original_input = benchmark._random_input
+    benchmark._DDR_CPU_THREADS = 4
+    if os.environ.get("ENGRAM_BENCH_W_STD") == "0.02":
+        # The upstream benchmark generates W, then M and G. Vary only W before quantization.
+        original_input = benchmark._random_input
 
-    def generate_weight(rows, width, dtype, generator):
-        result = torch.empty(rows, width, dtype=dtype)
-        for block in result.split(max(1, (1 << 20) // width)):
-            block.copy_(torch.randn(block.shape, dtype=torch.float32, generator=generator).mul_(0.02))
-        benchmark._random_input = original_input
-        return result
+        def generate_weight(rows, width, dtype, generator):
+            result = torch.empty(rows, width, dtype=dtype)
+            for block in result.split(max(1, (1 << 20) // width)):
+                block.copy_(torch.randn(block.shape, dtype=torch.float32, generator=generator).mul_(0.02))
+            benchmark._random_input = original_input
+            return result
 
-    benchmark._random_input = generate_weight
-benchmark.main()
+        benchmark._random_input = generate_weight
+    benchmark.main()

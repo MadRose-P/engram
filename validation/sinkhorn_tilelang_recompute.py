@@ -1,0 +1,135 @@
+"""Recompute Nesterov directions in the Ascend row normalization kernel.
+
+Derived from DeepSeek TileKernels at 370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18.
+
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+import tilelang
+from tilelang.ascend import language as T
+from tilelang.ascend.language import simd as S
+
+
+@tilelang.jit
+def get_recompute_step_kernel(
+    head_dim: int,
+    eps: float,
+    beta: float,
+    num_vec_cores: int,
+):
+    vec_size = 64
+    num_accs = 4 if head_dim % 256 == 0 else 2
+    assert head_dim % (vec_size * num_accs) == 0
+    num_rows = T.dynamic('num_rows')
+    num_chunks = head_dim // vec_size
+    num_stages = 4
+    batch_size = 256
+
+    @T.prim_func
+    def recompute_step_kernel(
+        gradient: T.Tensor[(num_rows, head_dim), T.bfloat16],
+        momentum: T.Tensor[(num_rows, head_dim), T.float32],
+        row_scale: T.Tensor[(num_rows,), T.float32],
+        col_scale: T.Tensor[(head_dim,), T.float32],
+        row_norm: T.Tensor[(num_rows,), T.float32],
+        col_sumsq_partial: T.Tensor[(num_vec_cores, head_dim), T.float32],
+    ):
+        with T.Kernel(num_vec_cores) as core_id:
+            col_scale_ub = T.alloc_shared((head_dim,), T.float32)
+            col_sumsq_ub = T.alloc_shared((head_dim,), T.float32)
+            grad_ub = T.alloc_shared((head_dim,), T.bfloat16)
+            momentum_ub = T.alloc_shared((head_dim,), T.float32)
+            matrix_ub = T.alloc_shared((head_dim,), T.float32)
+            row_stats_batch_ub = T.alloc_shared((2, batch_size), T.float32)
+            T.annotate_buffer_versions(
+                {
+                    grad_ub: num_stages,
+                    momentum_ub: num_stages,
+                    matrix_ub: num_stages,
+                    row_stats_batch_ub: num_stages,
+                }
+            )
+
+            T.copy(col_scale, col_scale_ub)
+            with T.SimdVF():
+                T.clear(col_sumsq_ub)
+
+            num_batches = T.ceildiv(num_rows, batch_size)
+            for batch_id in T.Persistent([num_batches], num_vec_cores, core_id, group_size=1, num_stages=num_stages):
+                row_start = batch_id * batch_size
+                batch_rows = T.min(batch_size, num_rows - row_start)
+                T.copy(row_scale[row_start : row_start + batch_rows], row_stats_batch_ub[0, :batch_rows])
+                for output_slot in T.serial(batch_rows):
+                    row = row_start + output_slot
+                    T.copy(gradient[row, :], grad_ub)
+                    T.copy(momentum[row, :], momentum_ub)
+
+                    with T.SimdVF():
+                        zero = S.vdup(0.0, T.float32)
+                        one = S.vdup(1.0, T.float32)
+                        accum = S.alloc_local((num_accs,), T.float32)
+                        for acc_id in T.unroll(num_accs, explicit=True):
+                            accum[acc_id] = zero
+
+                        scale = S.vld(row_stats_batch_ub[0, output_slot], dist='BRC_B32')
+                        direction = S.alloc_var(T.float32)
+                        for chunk_group in T.serial(num_chunks // num_accs):
+                            for acc_id in T.unroll(num_accs, explicit=True):
+                                chunk = chunk_group * num_accs + acc_id
+                                offset = chunk * vec_size
+                                grad = S.vcvt(S.vld(grad_ub[offset], dist='UNPK_B16'), T.float32, part=0)
+                                direction = S.vmuls(grad, 1.0 - beta)
+                                S.vaxpy(direction, S.vld(momentum_ub[offset]), beta)
+                                base = S.vmul(S.vmul(scale, direction), S.vld(col_scale_ub[offset]))
+                                S.vmula(accum[acc_id], base, base)
+                                S.vsts(matrix_ub[offset], base)
+
+                        if num_accs == 4:
+                            for acc_id in T.unroll(2, explicit=True):
+                                accum[acc_id] = S.vadd(accum[acc_id], accum[acc_id + 2])
+                        accum[0] = S.vadd(accum[0], accum[1])
+
+                        norm = S.vsqrt(S.vcadd(accum[0]))
+                        inv_norm = S.vdiv(one, S.vadds(norm, eps))
+                        normalized_scale = S.vmul(scale, inv_norm)
+                        inv_norm_vec = S.vdupv(inv_norm)
+                        S.vsts(row_stats_batch_ub[1, output_slot], norm, dist='ONEPT_B32')
+                        S.vsts(row_stats_batch_ub[0, output_slot], normalized_scale, dist='ONEPT_B32')
+
+                        S.mem_bar('VST_VLD')
+                        col_acc = S.alloc_var(T.float32)
+                        normalized_base = S.alloc_var(T.float32)
+                        for chunk in T.serial(num_chunks):
+                            offset = chunk * vec_size
+                            col_acc = S.vld(col_sumsq_ub[offset])
+                            normalized_base = S.vmul(S.vld(matrix_ub[offset]), inv_norm_vec)
+                            S.vmula(col_acc, normalized_base, normalized_base)
+                            S.vsts(col_sumsq_ub[offset], col_acc)
+
+                T.copy(row_stats_batch_ub[1, :batch_rows], row_norm[row_start : row_start + batch_rows])
+                T.copy(row_stats_batch_ub[0, :batch_rows], row_scale[row_start : row_start + batch_rows])
+
+            T.ascend_pipe_barrier('PIPE_ALL')
+            T.copy(col_sumsq_ub, col_sumsq_partial[core_id, :])
+
+    return recompute_step_kernel

@@ -43,7 +43,8 @@ def build(mesh, seed):
     model = _build_deepseek_v41_model(args, tokenizer=tokenizer)
     table = model.model.layers[1].engram.embed
     table.pin_memory = False
-    table.shard_(mesh)
+    if mesh is not None:
+        table.shard_(mesh)
     initialize_deepseek_v41_model(model)
     backbone = [p for p in model.parameters() if p is not table.weight]
     optimizer = torch.optim.AdamW(backbone, lr=0.001, weight_decay=0.0, foreach=False)
