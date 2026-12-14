@@ -26,18 +26,19 @@ WIDTH = 256
 VOCAB = 64
 
 
-def build(mesh, seed):
+def build(mesh, seed, *, layers=2, engram_layers=(1,), dim=32, sequence_length=16,
+          hash_vocab=479):
     torch.manual_seed(seed)
     vocab = {f"word{i}": i for i in range(VOCAB)}
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab)))
-    args = ModelArgs(max_batch_size=2, max_seq_len=16, vocab_size=VOCAB, dim=32,
-                     moe_inter_dim=32, n_layers=2, n_mtp_layers=0, n_heads=2,
+    args = ModelArgs(max_batch_size=2, max_seq_len=sequence_length, vocab_size=VOCAB, dim=dim,
+                     moe_inter_dim=dim, n_layers=layers, n_mtp_layers=0, n_heads=2,
                      n_routed_experts=4, n_activated_experts=2, q_lora_rank=32,
                      head_dim=32, rope_head_dim=16, o_groups=1, o_lora_rank=32,
-                     window_size=16, compress_ratios=(0, 0), kv_source_layers=(),
+                     window_size=sequence_length, compress_ratios=(0,) * layers, kv_source_layers=(),
                      index_source_layers=(), original_seq_len=0,
-                     engram_layer_ids=(1,), engram_max_ngram_size=3,
-                     engram_num_embeddings=(ROWS,), engram_vocab_size=479,
+                     engram_layer_ids=engram_layers, engram_max_ngram_size=3,
+                     engram_num_embeddings=(ROWS,) * len(engram_layers), engram_vocab_size=hash_vocab,
                      engram_n_heads=2, engram_head_dim=WIDTH,
                      engram_compressed_vocab_size=VOCAB)
     model = _build_deepseek_v41_model(args, tokenizer=tokenizer)
@@ -119,11 +120,11 @@ class Trajectory:
         return loss.item(), gradient, grad, keep, changed
 
 
-def batch(generator):
+def batch(generator, sequence_length=16):
     # Predict the next token in synthetic cyclic sequences from independently sampled starts.
     starts = torch.randint(VOCAB, (2, 1), generator=generator)
     strides = torch.randint(1, 6, (2, 1), generator=generator)
-    return (starts + strides * torch.arange(16)) % VOCAB
+    return (starts + strides * torch.arange(sequence_length)) % VOCAB
 
 
 def run(args, stack):

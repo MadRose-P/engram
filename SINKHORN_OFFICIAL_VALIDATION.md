@@ -173,6 +173,50 @@ DeepSeek 还发布了 CUDA 和昇腾的 TileLang 高性能子算子。其 `step_
 
 这些是基于四卡记录与源码推导的下一版优化空间。9 ms 对应一个训练步内更新一个 Engram 层一次。小幅生命周期调整与融合核都需要在同一组卡上复测更新峰值与 P50/P95，再对照官方的 FP8 编码、FP32 动量、掩码及多步 loss；融合核尤其要核对舍入边界的数值。
 
+## 从 6 GB 内最快方案继续优化
+
+此前多步训练的起点是每块 131,072 行的核内重算。一次训练步更新一张表，更新中位耗时 61.68 ms，官方昇腾基线为 52.57 ms。本轮保留五轮全表行列归一化以及每轮的跨卡列归约。即使每一行都有梯度，也能执行相同的核。两项改动都利用同一行的数据已经在片上的机会。[昇腾核实现](validation/sinkhorn_tilelang_recompute.py)
+
+| 方案 | 与上一种方案相比，设备上少做了什么 | 需核对的数值行为 |
+| --- | --- | --- |
+| 融合最终写回 | 一次读入本地 BF16 梯度、更新后的 FP32 动量和 FP8 权重，在片上重建方向、做最后一次行归一化、更新并饱和舍入，直接写回 FP8 权重。省去分块生成的多个 FP32 中间张量和逐块发射写回算子。 | 权重舍入、饱和、正负零及运行时学习率 |
+| 再融合同步前的动量与行范数计算 | 在更新动量的核里直接生成每行的范数，只向 HBM 写回动量和一个 FP32 行统计量，省去初始化阶段的 FP32 方向块。 | 范数的 FP32 求和顺序可能影响刚好位于全局阈值附近的行 |
+
+两项改动都按本地分片的实际有效行数运行。优化器接口接收表的分片进程组、全局有效行数和当前学习率，阈值归约及五次列归约都在该组内完成。某列的全局平方和为零时将列系数置零，避免连续除以极小的 ε 后生成无穷值。边界对照在独立的两个双卡组上运行，包含不等长分片、尾块、空分片、全零列、阈值附近的行和 FP8 饱和。零列用同样处理零列的官方核调用端作为对照。[更新入口](validation/sinkhorn_tilelang_update.py) · [边界对照](validation/check_sinkhorn_writeback.py)
+
+训练复用 DeepSeek-V4.1 的模型代码。两层配置延续前次单表测试，六层配置在第 2 层和第 5 层各接一张表，主干宽 128，序列长 64。两张表的单卡分片均为 300 万行 × 256 维，每一步都读取各自反向传播产生的梯度。每张表有 2,048 个可寻址桶。另用稠密随机 BF16 梯度覆盖整表，每 313 行清零一行，同时比对所有权重编码、动量和掩码。计时起点是数据已在 HBM，终点是设备同步完成。正式训练接入时，本地梯度需已完成累积、跨副本汇总及所需的梯度裁剪，调度器提供当前学习率，检查点按表的所有者保存 FP8 权重和 FP32 动量。当前模型对照使用自定义查表及训练循环，正式 FSDPTurbo 的分片、流水并行和断点续训需要在实际训练入口验证。[模型对照脚本](validation/compare_sinkhorn_tilelang_training.py) · [稠密对照脚本](validation/benchmark_sinkhorn_tilelang_memory.py)
+
+### 四卡满尺寸稠密更新
+
+每张卡更新一张表的 300 万行分片。下表单位为毫秒，峰值为单卡十进制 GB。完整更新取 30 个样本的最慢卡，分段 P50 取另外 10 次更新中各阶段的最慢卡，各列独立取中位数。所有输入已在 HBM。
+
+| 方案 | 更新 P50 / P95 | 准备与阈值 P50 | 五轮归一化含通信 P50 | 最终写回 P50 | 张量峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 官方昇腾基线 | 52.74 / 53.12 | 6.39 | 32.41 | 13.66 | 14.650 GB |
+| 此前最快的预算内方案 | 62.64 / 64.60 | 10.40 | 33.56 | 17.53 | 5.823 GB |
+| 融合最终写回 | 48.10 / 49.93 | 11.21 | 33.68 | 2.75 | 5.540 GB |
+| 再融合动量与行范数 | **39.79 / 40.37** | **3.54** | 33.54 | 2.76 | **5.420 GB** |
+
+相对原方案，完整更新缩短 22.86 ms，较同场官方基线快 12.96 ms。分段计时把第一项收益定位在最终写回，第二项收益定位在动量准备。四条路径都保留六次跨卡求和。两种融合方案各自与基线逐一比较了 30.72 亿个 FP8 权重编码、等量 FP32 动量和 1,200 万行掩码，差异均为零。两个分片组的边界测试也均无差异，包括有意构造的阈值附近输入。这些结果覆盖本次实测的输入和配方。[稠密计时及全表对照](validation/sinkhorn_dense_writeback_results.json) · [边界测试记录](validation/sinkhorn_writeback_edge_results.json)
+
+### 收益带进模型训练后有多少
+
+四卡用相同的初始权重、合成训练序列和验证集从头重跑每个方案，本轮种子为 1541。单表配置每种跑 128 步，双表配置每种跑 48 步。两种配置都跳过前 8 步后取中位数，每步取最慢卡。表内是毫秒；双表更新列计入本步两张表的顺序更新。完整训练步另含查表、前反向、梯度汇总和主干 AdamW。
+
+| 方案 | 两层、单表更新 P50 | 单表训练整步 P50 | 六层、双表更新合计 P50 | 双表训练整步 P50 |
+| --- | ---: | ---: | ---: | ---: |
+| 官方昇腾基线 | 52.54 | 128.06 | 104.60 | 318.23 |
+| 此前最快的预算内方案 | 61.58 | 134.39 | 117.95 | 332.65 |
+| 融合最终写回 | 47.02 | 121.14 | 88.98 | 313.23 |
+| 再融合动量与行范数 | **39.49** | **116.90** | **78.70** | **309.68** |
+| 末尾重复官方基线 | 52.56 | 129.43 | 104.66 | 324.94 |
+
+单表训练中，两项融合共追回 **22.09 ms/步的表更新**，较开头官方基线快 13.05 ms。整步较此前方案快 17.50 ms，较开头官方基线快 11.17 ms。六层双表更新较此前方案快 **39.25 ms/步**，整步快 **22.96 ms/步**。与首尾两次官方基线比，双表更新快 25.90–25.95 ms，整步快 8.55–15.26 ms。两次官方对照的双表更新 P50 相差约 0.05 ms，整步 P50 相差 6.71 ms，外推整步收益时应计入主干与调度波动。[单表逐步结果](validation/sinkhorn_training_writeback_results.json) · [双表逐步结果](validation/sinkhorn_multilayer_writeback_results.json)
+
+单表验证 loss 从 4.642458 降到 1.994603，双表从 4.601566 降到 0.941314。两种融合方案逐步对齐各自的基线，128 或 48 个训练 loss、含初始点的 17 或 7 个验证 loss 最大绝对差均为零。每一步还核对每张表的 2,048 个可寻址行，FP8 编码、FP32 动量、阈值掩码均一致，其余行意外通过阈值的数量为零。
+
+单表两项融合后的 Engram 张量峰值为 **5.420 GB/卡**，包含常驻 W/G/M 共 5.376 GB，新增工作区约 43.85 MB。六层模型同卡保存两张表，两表常驻量为 10.752 GB，顺序更新时工作区最多新增 46.85 MB，两表合计 **10.799 GB/卡**。6 GB 若是整网所有 Engram 层合计预算，就要按每卡实际持有的表和分片重新核算。这里统计张量分配，主干、通信库自有缓冲和分配器保留空间另计。10T 训练的进程组大小、跨节点时延以及与流水线的重叠程度将决定能兑现的整步收益。
+
 ## 复现
 
 将上文两个固定提交分别检出到 `ref/TileKernels` 与 `ref/FSDPTurbo-sinkhorn`。也可用 `TILEKERNELS_ROOT` 指定官方源码位置。按同事分支文档编译 DDR 主机助手，使用带 torch_npu 与 Triton Ascend 的环境。在本机按卡池规则取得对应租约后运行 NPU 命令，并在使用完毕后归还租约。算子脚本写一个 CSV，训练脚本为每个 rank 写一个 CSV，仓内数据合并了相应的运行记录。[主机助手编译方法](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/docs/zh/features/engram_sinkhorn.md)
@@ -216,4 +260,18 @@ unset TORCH_DEVICE_BACKEND_AUTOLOAD
 npu-run submit 4 --minutes 17 -- torchrun --standalone --nproc-per-node=4 \
   validation/compare_sinkhorn_tilelang_training.py --rows 3000000 --steps 128 \
   --warmup 8 --eval-every 8 --output /tmp/sinkhorn-four-card-training.json
+```
+
+取得四卡租约后，可用同一环境复现本轮融合写回。单独的 10 次分段计时用 NPU 事件记录准备、五轮迭代和写回，30 次主计时使用完整更新前后的设备同步。
+
+```bash
+torchrun --standalone --nproc-per-node=4 validation/check_sinkhorn_writeback.py \
+  --output /tmp/sinkhorn-writeback-edge.json
+torchrun --standalone --nproc-per-node=4 validation/benchmark_sinkhorn_tilelang_memory.py \
+  --rows 3000000 --chunk-rows 131072 --native-bf16 --phase-samples 10 \
+  --modes fused_recompute fused_writeback fused_prepare_writeback --output /tmp/sinkhorn-writeback-dense.json
+torchrun --standalone --nproc-per-node=4 validation/compare_sinkhorn_tilelang_training.py \
+  --writeback --steps 128 --output /tmp/sinkhorn-writeback-training.json
+torchrun --standalone --nproc-per-node=4 validation/compare_sinkhorn_tilelang_training.py \
+  --writeback --multilayer --steps 48 --output /tmp/sinkhorn-writeback-multilayer.json
 ```

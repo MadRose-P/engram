@@ -18,99 +18,30 @@ import torch_npu
 import tilelang
 
 from benchmark_sinkhorn_tilelang import seeds, update
-from sinkhorn_tilelang_recompute import get_recompute_step_kernel
-from tile_kernels.config import get_num_vec_cores
-from tile_kernels.engram import (
-    engram_sinkhorn_finalize,
-    engram_sinkhorn_momentum_update,
-    engram_sinkhorn_step,
-    engram_sinkhorn_step_reduce,
-)
+from sinkhorn_tilelang_update import RECIPE, WIDTH, sinkhorn_hbm_step_, update_chunked
 
-WIDTH = 256
-RECIPE = (0.95, 0.001, 1e-20, 11)
 MODES = ("baseline", "chunked_writeback", "recompute", "fused_recompute")
-WEIGHT_STEP = 0.001 * 0.18
-
-
-def write_weights(weight, base, row_scale, col_scale, eps):
-    direction = engram_sinkhorn_finalize(base, row_scale, col_scale, eps, math.sqrt(WIDTH))
-    result = weight.float().sub_(direction, alpha=WEIGHT_STEP)
-    weight.copy_(result.clamp_(-448, 448))
-
-
-def reconstruct(gradient, momentum, beta):
-    # The official Ascend kernel uses FP32 scaled_grad followed by vaxpy.
-    return gradient.float().mul_(1 - beta).add_(momentum, alpha=beta)
-
-
-def update_chunked(weight, momentum, grad, chunk_rows, mode):
-    beta, tau, eps, k = RECIPE
-    rows = weight.size(0)
-    blocks = [slice(start, min(start + chunk_rows, rows)) for start in range(0, rows, chunk_rows)]
-    recompute = mode != "chunked_writeback"
-
-    if recompute:
-        lengths = torch.empty(rows, dtype=torch.float32, device=weight.device)
-        for block in blocks:
-            base_block = engram_sinkhorn_momentum_update(
-                grad[block].flatten(), momentum[block].flatten(), beta
-            ).view(-1, WIDTH)
-            lengths[block].copy_(torch.linalg.vector_norm(base_block, dim=1))
-            del base_block
-    else:
-        base = engram_sinkhorn_momentum_update(grad.flatten(), momentum.flatten(), beta).view_as(momentum)
-        lengths = torch.linalg.vector_norm(base, dim=1)
-
-    total = lengths.sum()
-    dist.all_reduce(total)
-    keep = lengths > total / (rows * dist.get_world_size()) * tau
-    del lengths
-    row_scale = keep.float()
-    col_scale = torch.ones(WIDTH, dtype=torch.float32, device=weight.device)
-    sums = torch.empty_like(col_scale)
-    if mode == "fused_recompute":
-        num_cores = get_num_vec_cores()
-        fused_step = get_recompute_step_kernel(WIDTH, eps, beta, num_cores)
-        row_norm = torch.empty_like(row_scale)
-        partial_sums = col_scale.new_empty((num_cores, WIDTH))
-
-    for _ in range(k // 2):
-        if mode == "fused_recompute":
-            fused_step(grad, momentum, row_scale, col_scale, row_norm, partial_sums)
-            engram_sinkhorn_step_reduce(partial_sums, sums)
-        elif recompute:
-            sums.zero_()
-            block_sums = torch.empty_like(sums)
-            for block in blocks:
-                base_block = reconstruct(grad[block], momentum[block], beta)
-                # Initialize masked row scales to zero, so masked rows contribute zero.
-                _, partial = engram_sinkhorn_step(base_block, row_scale[block], col_scale, eps)
-                engram_sinkhorn_step_reduce(partial, block_sums)
-                sums.add_(block_sums)
-                del base_block
-        else:
-            _, partial = engram_sinkhorn_step(base, row_scale, col_scale, eps)
-            engram_sinkhorn_step_reduce(partial, sums)
-        dist.all_reduce(sums)
-        col_scale.div_(sums.sqrt_().add_(eps))
-
-    for block in blocks:
-        base_block = reconstruct(grad[block], momentum[block], beta) if recompute else base[block]
-        write_weights(weight[block], base_block, row_scale[block], col_scale, eps)
-        del base_block
-    return keep
 
 
 def step(mode, weights, chunk_rows):
     if mode == "baseline":
         return update(*weights, RECIPE)
+    if mode in ("fused_writeback", "fused_prepare_writeback"):
+        beta, tau, eps, k = RECIPE
+        return sinkhorn_hbm_step_(*weights, shard_group=dist.group.WORLD,
+                                  global_rows=weights[0].size(0) * dist.get_world_size(),
+                                  lr=0.001, gamma=0.18, beta=beta, tau=tau, eps=eps, iterations=k,
+                                  fuse_prepare=mode == "fused_prepare_writeback", chunk_rows=chunk_rows)
     return update_chunked(*weights, chunk_rows, mode)
 
 
-def inputs(rows, rank):
+def inputs(rows, rank, native_bf16=False):
     host = seeds(rows, rank)
     host[2] = host[2].to(torch.bfloat16)
+    if native_bf16:
+        generator = torch.Generator().manual_seed(8191 + rank)
+        for block in host[2].split(4096):
+            block.copy_(torch.randn(block.shape, generator=generator))
     # Cover both active and masked rows without replacing the dense workload.
     host[1][::313].zero_()
     host[2][::313].zero_()
@@ -151,6 +82,37 @@ def measure(mode, chunk_rows, host, device, warmup, repeats):
     }
 
 
+def measure_phases(mode, chunk_rows, host, device, repeats):
+    """Measure separate updates using stream events. Keep instrumentation out of the main timings."""
+    weight, momentum, grad = (value.to(device) for value in host)
+    samples = []
+    for iteration in range(1 + repeats):
+        weight.copy_(host[0])
+        momentum.copy_(host[1])
+        torch.npu.synchronize()
+        dist.barrier()
+        torch.npu.synchronize()
+        events = [torch.npu.Event(enable_timing=True) for _ in range(4)]
+        boundaries = iter(events)
+
+        def mark():
+            next(boundaries).record()
+
+        mark()
+        if mode == "baseline":
+            update(weight, momentum, grad, RECIPE, phase_end=mark)
+        else:
+            update_chunked(weight, momentum, grad, chunk_rows, mode, phase_end=mark)
+        mark()
+        torch.npu.synchronize()
+        if iteration:
+            samples.append([a.elapsed_time(b) for a, b in zip(events, events[1:])])
+    times = torch.tensor(samples, device=device)
+    dist.all_reduce(times, op=dist.ReduceOp.MAX)
+    phases = ("prepare_ms", "iterations_ms", "writeback_ms")
+    return dict(zip(phases, times.T.tolist(), strict=True))
+
+
 def compare(mode, chunk_rows, host, reference, device):
     weight, momentum, grad = (x.to(device) for x in host)
     keep = step(mode, (weight, momentum, grad), chunk_rows)
@@ -183,9 +145,9 @@ def compare(mode, chunk_rows, host, reference, device):
 
 def run(args, device):
     rank = dist.get_rank()
-    host = inputs(args.rows, rank)
+    host = inputs(args.rows, rank, args.native_bf16)
     cases = [("baseline", None)]
-    cases.extend((mode, chunk_rows) for mode in MODES[1:] for chunk_rows in args.chunk_rows)
+    cases.extend((mode, chunk_rows) for mode in args.modes for chunk_rows in args.chunk_rows)
     result = {
         "rows_per_rank": args.rows,
         "width": WIDTH,
@@ -199,6 +161,7 @@ def run(args, device):
         "weight_dtype": "float8_e4m3fn",
         "gradient_dtype": "bfloat16",
         "momentum_dtype": "float32",
+        "native_bf16_values": args.native_bf16,
         "masked_input_every_n_rows": 313,
         "warmup": args.warmup,
         "samples": args.samples,
@@ -210,6 +173,8 @@ def run(args, device):
             print(f"Measuring {mode}, chunk_rows={chunk_rows}", flush=True)
         torch.npu.empty_cache()
         values = measure(mode, chunk_rows, host, device, args.warmup, args.samples)
+        if args.phase_samples:
+            values["phases"] = measure_phases(mode, chunk_rows, host, device, args.phase_samples)
         result["runs"].append(values)
         if rank == 0:
             args.output.write_text(json.dumps(result, indent=2) + "\n")
@@ -228,13 +193,16 @@ def run(args, device):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-bf16", action="store_true", help="Use dense BF16 gradients without prior FP8 quantization")
+    parser.add_argument("--modes", nargs="+", choices=(*MODES[1:], "fused_writeback", "fused_prepare_writeback"), default=MODES[1:])
     parser.add_argument("--rows", type=int, default=3_000_000)
     parser.add_argument("--chunk-rows", type=int, nargs="+", default=[131_072])
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--phase-samples", type=int, default=0, help="Additional updates with per-phase NPU events")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if min(args.rows, args.samples, *args.chunk_rows) <= 0 or args.warmup < 1:
+    if min(args.rows, args.samples, *args.chunk_rows) <= 0 or args.warmup < 1 or args.phase_samples < 0:
         parser.error("rows, chunks, warmup and samples must be positive")
     if any(rows % 256 for rows in args.chunk_rows):
         parser.error("chunk row counts must be multiples of 256 for aligned row slices")

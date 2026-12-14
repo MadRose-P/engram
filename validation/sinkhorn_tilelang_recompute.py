@@ -133,3 +133,122 @@ def get_recompute_step_kernel(
             T.copy(col_sumsq_ub, col_sumsq_partial[core_id, :])
 
     return recompute_step_kernel
+
+
+@tilelang.jit
+def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: int):
+    """Apply the official final row normalization and write E4M3FN in place."""
+    assert head_dim == 256
+    tile_rows = 16
+    lanes = 64
+    num_rows = T.dynamic("num_rows")
+    alpha = head_dim ** 0.5
+
+    @T.prim_func
+    def writeback(
+        gradient: T.Tensor[(num_rows, head_dim), T.bfloat16],
+        momentum: T.Tensor[(num_rows, head_dim), T.float32],
+        weight: T.Tensor[(num_rows, head_dim), T.float8_e4m3fn],
+        row_scale: T.Tensor[(num_rows,), T.float32],
+        col_scale: T.Tensor[(head_dim,), T.float32],
+        negative_step: T.float32,
+    ):
+        with T.Kernel(num_vec_cores) as core_id:
+            grad_ub = T.alloc_shared((tile_rows, head_dim), T.bfloat16)
+            momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
+            weight_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
+            result_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
+            rows_ub = T.alloc_shared((tile_rows,), T.float32)
+            cols_ub = T.alloc_shared((head_dim,), T.float32)
+            T.annotate_buffer_versions({
+                grad_ub: 2, momentum_ub: 2, weight_ub: 2, result_ub: 2, rows_ub: 2,
+            })
+            T.copy(col_scale, cols_ub)
+            for tile in T.Persistent([T.ceildiv(num_rows, tile_rows)], num_vec_cores,
+                                     core_id, group_size=1, num_stages=2):
+                start = tile * tile_rows
+                count = T.min(tile_rows, num_rows - start)
+                T.copy(gradient[start:start + count, :], grad_ub[:count, :])
+                T.copy(momentum[start:start + count, :], momentum_ub[:count, :])
+                T.copy(weight[start:start + count, :], weight_ub[:count, :])
+                T.copy(row_scale[start:start + count], rows_ub[:count])
+                with T.SimdVF():
+                    zero = S.vdup(0.0, T.float32)
+                    numerator = S.vdup(alpha, T.float32)
+                    for row in T.serial(count):
+                        scale = S.vld(rows_ub[row], dist='BRC_B32')
+                        base = S.alloc_var(T.float32)
+                        updated = S.alloc_var(T.float32)
+                        values = S.alloc_local((4,), T.float32)
+                        squares = S.alloc_local((4,), T.float32)
+                        for i in T.unroll(4, explicit=True):
+                            offset = i * lanes
+                            grad = S.vcvt(S.vld(grad_ub[row, offset], dist='UNPK_B16'), T.float32, part=0)
+                            base = S.vmuls(grad, 1.0 - beta)
+                            S.vaxpy(base, S.vld(momentum_ub[row, offset]), beta)
+                            values[i] = S.vmul(S.vmul(scale, base), S.vld(cols_ub[offset]))
+                            squares[i] = zero
+                            S.vmula(squares[i], values[i], values[i])
+                        # Same tree and operation order as the official 256-wide finalizer.
+                        sums = S.vadd(S.vadd(squares[0], squares[2]), S.vadd(squares[1], squares[3]))
+                        norm = S.vsqrt(S.vcadd(sums))
+                        factor = S.vdupv(S.vdiv(numerator, S.vadds(norm, eps)))
+                        for i in T.unroll(4, explicit=True):
+                            offset = i * lanes
+                            direction = S.vmul(values[i], factor)
+                            updated = S.vcvt(S.vld(weight_ub[row, offset], dist='UNPK4_B8'), T.float32)
+                            S.vaxpy(updated, direction, negative_step)
+                            clamped = S.vmins(S.vmaxs(updated, -448.0), 448.0)
+                            S.vsts(result_ub[row, offset], S.vcvt(clamped, T.float8_e4m3fn), dist='PK4_B32')
+                T.copy(result_ub[:count, :], weight[start:start + count, :])
+
+    return writeback
+
+
+@tilelang.jit
+def get_momentum_norm_kernel(head_dim: int, beta: float, num_vec_cores: int):
+    """Update FP32 momentum in place and emit just one threshold statistic per row."""
+    assert head_dim == 256
+    tile_rows = 16
+    num_rows = T.dynamic("num_rows")
+
+    @T.prim_func
+    def momentum_norm(
+        gradient: T.Tensor[(num_rows, head_dim), T.bfloat16],
+        momentum: T.Tensor[(num_rows, head_dim), T.float32],
+        norms: T.Tensor[(num_rows,), T.float32],
+    ):
+        with T.Kernel(num_vec_cores) as core_id:
+            grad_ub = T.alloc_shared((tile_rows, head_dim), T.bfloat16)
+            momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
+            norms_ub = T.alloc_shared((tile_rows,), T.float32)
+            T.annotate_buffer_versions({grad_ub: 2, momentum_ub: 2, norms_ub: 2})
+            for tile in T.Persistent([T.ceildiv(num_rows, tile_rows)], num_vec_cores,
+                                     core_id, group_size=1, num_stages=2):
+                start = tile * tile_rows
+                count = T.min(tile_rows, num_rows - start)
+                T.copy(gradient[start:start + count, :], grad_ub[:count, :])
+                T.copy(momentum[start:start + count, :], momentum_ub[:count, :])
+                with T.SimdVF():
+                    beta_vec = S.vdup(beta, T.float32)
+                    zero = S.vdup(0.0, T.float32)
+                    for row in T.serial(count):
+                        base = S.alloc_var(T.float32)
+                        state = S.alloc_var(T.float32)
+                        squares = S.alloc_local((4,), T.float32)
+                        for i in T.unroll(4, explicit=True):
+                            offset = i * 64
+                            g = S.vcvt(S.vld(grad_ub[row, offset], dist='UNPK_B16'), T.float32, part=0)
+                            base = S.vmuls(g, 1.0 - beta)
+                            state = S.vld(momentum_ub[row, offset])
+                            S.vmadd(state, beta_vec, base)
+                            S.vsts(momentum_ub[row, offset], state)
+                            S.vaxpy(base, state, beta)
+                            squares[i] = zero
+                            S.vmula(squares[i], base, base)
+                        sums = S.vadd(S.vadd(squares[0], squares[2]), S.vadd(squares[1], squares[3]))
+                        S.vsts(norms_ub[row], S.vsqrt(S.vcadd(sums)), dist='ONEPT_B32')
+                T.copy(momentum_ub[:count, :], momentum[start:start + count, :])
+                T.copy(norms_ub[:count], norms[start:start + count])
+
+    return momentum_norm

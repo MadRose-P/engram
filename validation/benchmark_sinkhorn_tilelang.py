@@ -28,7 +28,8 @@ from tile_kernels.torch.engram import (
 )
 
 
-def update(weight, momentum, grad, recipe, reference=False):
+def update(weight, momentum, grad, recipe, reference=False, *, group=None, global_rows=None,
+           weight_step=0.001 * 0.18, guard_zero_cols=False, phase_end=None):
     beta, tau, eps, k = recipe
     prepare = engram_sinkhorn_momentum_update_ref if reference else engram_sinkhorn_momentum_update
     finish = engram_sinkhorn_finalize_ref if reference else engram_sinkhorn_finalize
@@ -39,22 +40,30 @@ def update(weight, momentum, grad, recipe, reference=False):
     del grad_input
     lengths = torch.linalg.vector_norm(base, dim=1)
     total = lengths.sum()
-    dist.all_reduce(total)
-    keep = lengths > total / (weight.size(0) * dist.get_world_size()) * tau
+    dist.all_reduce(total, group=group)
+    rows = global_rows if global_rows is not None else weight.size(0) * dist.get_world_size(group)
+    keep = lengths > total / rows * tau
     base.masked_fill_(~keep[:, None], 0)
     row = keep.float()
     col = base.new_ones(weight.size(1))
     sums = torch.empty_like(col)
+    if phase_end is not None:
+        phase_end()
     for _ in range(k // 2):
         if reference:
             engram_sinkhorn_step_ref(base, row, col, sums, eps)
         else:
             _, partial = engram_sinkhorn_step(base, row, col, eps)
             engram_sinkhorn_step_reduce(partial, sums)
-        dist.all_reduce(sums)
+        dist.all_reduce(sums, group=group)
+        active = sums > 0 if guard_zero_cols else None
         col.div_(sums.sqrt_().add_(eps))
+        if active is not None:
+            col.masked_fill_(~active, 0)
+    if phase_end is not None:
+        phase_end()
     direction = finish(base, row, col, eps, math.sqrt(weight.size(1)))
-    result = weight.float().sub_(direction, alpha=0.001 * 0.18)
+    result = weight.float().sub_(direction, alpha=weight_step)
     weight.copy_(result.clamp_(-448, 448))
     return keep
 

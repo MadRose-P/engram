@@ -46,10 +46,11 @@ class DeviceEmbedding(torch.nn.Module):
         generator = torch.Generator().manual_seed(seed + self.rank)
         initial = torch.randn(self.logical_local_rows, WIDTH, generator=generator) * 0.02
         self.initial_bytes = initial.to(torch.float8_e4m3fn).view(torch.uint8).to(device)
-        self.weight = torch.zeros((physical_rows, WIDTH), dtype=torch.uint8, device=device)
+        # Keep rank-local W/M in state_dict just as a training checkpoint requires.
+        self.register_buffer("weight", torch.zeros((physical_rows, WIDTH), dtype=torch.uint8, device=device))
         self.weight.index_copy_(0, self.row_indices, self.initial_bytes)
-        self.momentum = torch.zeros_like(self.weight, dtype=torch.float32)
-        self.gradient = torch.empty_like(self.weight, dtype=torch.bfloat16)
+        self.register_buffer("momentum", torch.zeros_like(self.weight, dtype=torch.float32))
+        self.register_buffer("gradient", torch.empty_like(self.weight, dtype=torch.bfloat16), persistent=False)
 
     def forward(self, ids):
         local_ids = ids.flatten().to(torch.int32)
@@ -89,16 +90,19 @@ class DeviceEmbedding(torch.nn.Module):
 
 
 def build_trajectory(args, device):
-    # Reuse the original two-layer DeepSeek-V4.1 recipe and replace only its lookup storage.
-    model, old_table, _ = build(None, args.seed)
-    # The small backbone uses the portable mHC implementations on the NPU.
+    model, _, _ = build(None, args.seed, layers=args.layers, engram_layers=args.engram_layers,
+                        dim=args.dim, sequence_length=args.sequence_length,
+                        hash_vocab=449 if len(args.engram_layers) > 1 else 479)
     set_ops_backend_config({"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"})
-    logical_rows = old_table.num_embeddings
-    table = DeviceEmbedding(args.rows, logical_rows, args.seed, device)
-    model.model.layers[1].engram.embed = table
+    tables = []
+    for index, layer_id in enumerate(args.engram_layers):
+        module = model.model.layers[layer_id].engram
+        table = DeviceEmbedding(args.rows, module.embed.num_embeddings, args.seed + 8192 * index, device)
+        module.embed = table
+        tables.append(table)
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.0, foreach=False)
-    return model, table, optimizer
+    return model, tables, optimizer
 
 
 @torch.no_grad()
@@ -109,7 +113,7 @@ def evaluate(model, batches):
     return loss.item() / dist.get_world_size()
 
 
-def train_step(model, table, optimizer, ids, mode, chunk_rows):
+def train_step(model, tables, optimizer, ids, mode, chunk_rows):
     dist.barrier()
     torch.npu.synchronize()
     started = time.perf_counter_ns()
@@ -117,7 +121,8 @@ def train_step(model, table, optimizer, ids, mode, chunk_rows):
     optimizer.zero_grad(set_to_none=True)
     loss = model(input_ids=ids, labels=ids).loss
     loss.backward()
-    gradient = table.collect_gradient()
+    for table in tables:
+        table.collect_gradient()
     for parameter in model.parameters():
         if parameter.grad is not None:
             dist.all_reduce(parameter.grad)
@@ -127,7 +132,10 @@ def train_step(model, table, optimizer, ids, mode, chunk_rows):
     torch.npu.reset_peak_memory_stats()
     update_started = time.perf_counter_ns()
     with torch.no_grad():
-        keep = update_table(mode, (table.weight.view(torch.float8_e4m3fn), table.momentum, gradient), chunk_rows)
+        keep = [
+            update_table(mode, (table.weight.view(torch.float8_e4m3fn), table.momentum, table.gradient), chunk_rows)
+            for table in tables
+        ]
     torch.npu.synchronize()
     updated = time.perf_counter_ns()
     extra_bytes = torch.npu.max_memory_allocated() - resident
@@ -167,38 +175,52 @@ def run(args, device):
     rank = dist.get_rank()
     train_rng = torch.Generator().manual_seed(8451 + rank)
     eval_rng = torch.Generator().manual_seed(195 + rank)
-    batches = [batch(train_rng).to(device) for _ in range(args.steps)]
-    eval_batches = [batch(eval_rng).to(device) for _ in range(4)]
+    batches = [batch(train_rng, args.sequence_length).to(device) for _ in range(args.steps)]
+    eval_batches = [batch(eval_rng, args.sequence_length).to(device) for _ in range(4)]
     result = dict(rows_per_rank=args.rows, width=WIDTH, ranks=dist.get_world_size(),
                   devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), recipe=RECIPE,
                   steps=args.steps, timing_warmup=args.warmup, seed=args.seed,
-                  eval_every=args.eval_every, model_layers=2, logical_rows=ROWS,
+                  eval_every=args.eval_every, model_layers=args.layers, engram_layers=args.engram_layers, model_width=args.dim, logical_rows_per_table=ROWS, logical_rows=ROWS,
                   local_batch_size=batches[0].size(0), sequence_length=batches[0].size(1),
                   eval_batches_per_rank=len(eval_batches), device=torch.npu.get_device_name(),
                   deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
                   torch=str(torch.__version__), torch_npu=torch_npu.__version__,
                   tilelang=tilelang.__version__, runs=[])
     references = []
-    for mode, chunk_rows in CASES:
+    cases = CASES
+    if args.writeback:
+        cases = (("baseline", None), ("fused_recompute", 131_072),
+                 ("fused_writeback", 131_072), ("fused_prepare_writeback", 131_072),
+                 ("baseline_repeat", None))
+    for mode, chunk_rows in cases:
         if args.alternate_chunks and chunk_rows is not None:
             chunk_rows = 65_536 if chunk_rows == 131_072 else 131_072
         if rank == 0:
             print(f"Training {mode} for {args.steps} steps", flush=True)
-        model, table, optimizer = build_trajectory(args, device)
+        model, tables, optimizer = build_trajectory(args, device)
         initial_eval = evaluate(model, eval_batches)
         records = []
         run_result = dict(mode=mode, chunk_rows=chunk_rows, initial_eval=initial_eval, records=records)
         result["runs"].append(run_result)
         kernel_mode = "baseline" if mode == "baseline_repeat" else mode
         for index, ids in enumerate(batches):
-            loss, update_ms, step_ms, extra_bytes, keep = train_step(model, table, optimizer, ids, kernel_mode, chunk_rows)
+            loss, update_ms, step_ms, extra_bytes, keep = train_step(model, tables, optimizer, ids, kernel_mode, chunk_rows)
             eval_loss = evaluate(model, eval_batches) if (index + 1) % args.eval_every == 0 or index + 1 == args.steps else None
-            snapshot = table.snapshot(keep)
+            snapshots = [table.snapshot(mask) for table, mask in zip(tables, keep, strict=True)]
             del keep
             reference = references[index] if mode != "baseline" else None
-            metrics = compare(snapshot, reference, device)
+            table_metrics = [compare(snap, reference[i] if reference is not None else None, device)
+                             for i, snap in enumerate(snapshots)]
+            metrics = dict(table_metrics[0])
+            for later in table_metrics[1:]:
+                for key in metrics:
+                    if key == "momentum_max_abs":
+                        metrics[key] = max(metrics[key], later[key])
+                    else:
+                        metrics[key] += later[key]
+
             if mode == "baseline":
-                references.append(snapshot)
+                references.append(snapshots)
             if not math.isfinite(loss) or (eval_loss is not None and not math.isfinite(eval_loss)):
                 raise RuntimeError(f"Non-finite loss at step {index + 1} for {mode}")
             records.append(dict(step=index + 1, loss=loss, eval_loss=eval_loss,
@@ -213,7 +235,7 @@ def run(args, device):
             run_result[f"{key}_p95"] = values[math.ceil(0.95 * len(values)) - 1]
         if rank == 0:
             args.output.write_text(json.dumps(result, indent=2) + "\n")
-        del optimizer, model, table
+        del optimizer, model, tables
         torch.npu.empty_cache()
 
 
@@ -224,10 +246,15 @@ def main():
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--eval-every", type=int, default=8)
     parser.add_argument("--seed", type=int, default=1541)
+    parser.add_argument("--writeback", action="store_true", help="Compare the fused updates to both controls")
+    parser.add_argument("--multilayer", action="store_true", help="Six backbone layers and two full-sized Engram tables")
     parser.add_argument("--alternate-chunks", action="store_true",
                         help="Measure the other previously benchmarked block size for each optimization")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    args.layers, args.dim, args.sequence_length, args.engram_layers = (
+        (6, 128, 64, (1, 4)) if args.multilayer else (2, 32, 16, (1,))
+    )
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
