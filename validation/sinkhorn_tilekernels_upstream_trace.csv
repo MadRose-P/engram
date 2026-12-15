@@ -1,0 +1,6 @@
+test_input,device_id,stream_id,task_id,device_kernel,core_type,block_num,start_from_first_kernel_us,duration_us
+"numel=2560256,bf16_gradient,fp32_momentum,nesterov",5,61,14,engram_sinkhorn_momentum_kernel_asc_kernel,AI_VECTOR_CORE,64,0.000,12.440
+100001x256,5,61,32,engram_sinkhorn_step_kernel_asc_kernel,AI_VECTOR_CORE,64,95732.991,248.594
+26x256,5,61,42,engram_sinkhorn_step_reduce_kernel_asc_kernel,AI_VECTOR_CORE,1,133043.521,2.205
+64x256,5,61,47,engram_sinkhorn_step_reduce_kernel_asc_kernel,AI_VECTOR_CORE,1,157778.835,2.469
+100001x256,5,61,62,engram_sinkhorn_finalize_kernel_asc_kernel,AI_VECTOR_CORE,64,201490.147,233.793

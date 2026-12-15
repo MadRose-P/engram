@@ -112,6 +112,34 @@ c[j] = c[j] / (sqrt(global_sums[j]) + eps)
 
 这次时间线捕获用于归因。先前 256 步的整步吞吐和显存峰值来自关闭 profiler 的训练运行，包含完整主干、两张表的更新和搬运。约 9.23 GB 的显存差来自分配器峰值，这次设备时间线记录了核与 DMA 的执行时间。[256 步训练与计时口径](SINKHORN_PTB_VALIDATION.md#计时与数值口径)
 
+在这个四卡训练入口中，官方核的执行时间可以从同一条 rank 0 时间线单独读出。第 1 层的 momentum、五次 step 合计、五次 step_reduce 合计、finalize 分别为 3.141、32.014、0.008、6.662 ms。第 4 层分别为 3.098、32.005、0.009、6.631 ms。这些数值只累计对应设备核的任务时长。筛行、HCCL、FP8 写回和主机搬运均由训练脚本调度，分别出现在 trace 的其他任务里。[四卡基线设备任务](validation/sinkhorn_ptb_trace_baseline.csv)
+
+### DeepSeek 官方仓库原样运行
+
+2026-12-15 在单张 Ascend 950DT 上直接运行 TileKernels 提交 `370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18` 自带的数值对照用例。运行前逐字节核对了本地源码与该提交的官方归档。先执行选定用例，再用 CANN 9.2.1 的 `msprof` 包住同一条 pytest 命令采集设备时间线，两次均为 **5 passed**。[官方测试入口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py)
+
+| 官方用例 | 输入 | 设备核单次执行 |
+| --- | --- | ---: |
+| momentum update | 2,560,256 元素，BF16 梯度、FP32 动量、Nesterov | 12.440 µs |
+| step | 100,001 行 × 256 维 | 248.594 µs |
+| step_reduce | 26 × 256 局部列统计 | 2.205 µs |
+| step_reduce | 64 × 256 局部列统计 | 2.469 µs |
+| finalize | 100,001 行 × 256 维 | 233.793 µs |
+
+这五条任务均为 AI Vector Core 执行。表中取的是设备任务时长，每个用例独立校验一个核。跨卡归约、主机搬运及 FP8 权重写回的时间取自上一节的四卡训练。仓内 CSV 保留了官方用例的核名、设备和流编号、相对开始时间、耗时。服务器的完整采集保留在该次运行的 `mindstudio_profiler_output`，含 `msprof_*.json` 和 `op_summary_*.csv`。[官方用例设备任务摘录](validation/sinkhorn_tilekernels_upstream_trace.csv)
+
+在上述 TileKernels 提交和能运行其昇腾后端的环境中，从 TileKernels 仓库根目录复现该采集。
+
+```bash
+TK_TEST_LEVEL=1 msprof --output="$TRACE_DIR" --task-time=on --ai-core=off \
+  python -m pytest -p no:cacheprovider -q \
+  'tests/engram/test_engram_sinkhorn.py::test_engram_sinkhorn_momentum_update[numel=2560256,grad_dtype=bf16,momentum_dtype=fp32,nesterov=True,beta1=0.95,]' \
+  'tests/engram/test_engram_sinkhorn.py::test_engram_sinkhorn_step[num_rows=100001,head_dim=256,eps=1e-20,]' \
+  'tests/engram/test_engram_sinkhorn.py::test_engram_sinkhorn_step_reduce' \
+  'tests/engram/test_engram_sinkhorn.py::test_engram_sinkhorn_finalize[num_rows=100001,head_dim=256,eps=1e-20,]' \
+  -k 'not 5120'
+```
+
 ### 双表 PTB profiling 的复现方式
 
 在 PTB 环境中，先设置数据目录、模型目录、结果 JSON 和 trace 目录。脚本以相同顺序回放最后 5 个 batch 来采事件，再单独采一条时间线。[PTB 环境和输入](SINKHORN_PTB_VALIDATION.md#复现)
