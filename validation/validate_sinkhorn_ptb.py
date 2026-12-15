@@ -1,5 +1,6 @@
 """Four-rank PTB language modelling with native FSDPTurbo host lookup and 256-wide offloaded updates."""
 import argparse
+from contextlib import nullcontext
 import gc
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import statistics
 import sys
+import time
 
 from benchmark_sinkhorn_local import bind_rank
 
@@ -22,7 +24,7 @@ import torch.distributed as dist
 import torch_npu
 from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
-from benchmark_sinkhorn_offload_training import update_shard
+from benchmark_sinkhorn_offload_training import PHASES, profile_context, update_shard
 from compare_sinkhorn_tilelang_training import train_step
 from fsdp_turbo.models.deepseek.deepseek_v41.adapter import _build_deepseek_v41_model, initialize_deepseek_v41_model
 from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram import build_compressed_token_map
@@ -110,12 +112,18 @@ class State:
         self.gradient.index_copy_(0, indices.to(self.gradient.device), grad.to(self.gradient.device))
         self.table.clear_sparse_gradient()
 
-    def update(self, mode):
-        mask = update_shard(self, mode)
-        # Same stream orders D2H weight commit before retrieving the update mask.
-        changed = mask.cpu().nonzero().flatten()
-        rows = self.weight.index_select(0, changed).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
-        self.table.weight.data.index_copy_(0, changed, rows)
+    def update(self, mode, events=None, refresh_times=None, trace=False):
+        mask = update_shard(self, mode, events=events, trace=trace)
+        label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
+        with label:
+            # The blocking mask copy on the same stream waits for the W/M commit.
+            changed = mask.cpu()
+            started = time.perf_counter_ns() if refresh_times is not None else None
+            changed = changed.nonzero().flatten()
+            rows = self.weight.index_select(0, changed).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
+            self.table.weight.data.index_copy_(0, changed, rows)
+            if refresh_times is not None:
+                refresh_times.append((time.perf_counter_ns() - started) / 1e6)
         return mask
 
 
@@ -183,6 +191,37 @@ def state_signature(model, states):
     return result
 
 
+def profile_updates(model, states, optimizer, train, mode, trace_dir):
+    samples = []
+    for ids, _ in train[-5:]:
+        tables = []
+
+        def measure(state):
+            events, refresh = [], []
+            mask = state.update(mode, events=events, refresh_times=refresh)
+            tables.append((state.table.layer_id, events, refresh[0]))
+            return mask
+
+        train_step(model, states, optimizer, ids, mode, None, table_update=measure)
+        samples.append([
+            dict(layer=layer, refresh_cpu_ms=refresh, **{
+                phase: left.elapsed_time(right)
+                for phase, left, right in zip(PHASES, events[:-1], events[1:], strict=True)
+            })
+            for layer, events, refresh in tables
+        ])
+
+    def trace_update(state):
+        with torch.profiler.record_function(f'Engram/layer_{state.table.layer_id}'):
+            return state.update(mode, trace=True)
+
+    with profile_context(trace_dir, mode):
+        train_step(model, states, optimizer, train[-1][0], mode, None, table_update=trace_update)
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, samples)
+    return gathered
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--ptb', type=Path, required=True)
@@ -194,6 +233,7 @@ def main():
     p.add_argument('--length', type=int, default=128)
     p.add_argument('--seed', type=int, default=1541)
     p.add_argument('--valid-batches', type=int, default=8)
+    p.add_argument('--trace-dir', type=Path, help='Run separate device-event samples and export a rank-0 device trace')
     p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
     device = torch.device('npu', int(os.environ['LOCAL_RANK']))
@@ -244,6 +284,11 @@ def main():
                                  update_p50_ms=statistics.median(r['update_ms'] for r in timed),
                                  peak_bytes=max(r['peak_bytes'] for r in timed))
             save()
+            if args.trace_dir is not None:
+                if dist.get_rank() == 0:
+                    print(f'Profiling {mode}', flush=True)
+                run['profile_samples_ms_by_rank'] = profile_updates(model, states, opt, train, mode, args.trace_dir)
+                save()
             del model, states, opt
             gc.collect()
             torch.npu.empty_cache()
