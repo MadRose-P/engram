@@ -35,7 +35,7 @@ def gather(value):
 class DeviceEmbedding(torch.nn.Module):
     """Expose the small model's hash buckets in an evenly spaced, row-sharded HBM table."""
 
-    def __init__(self, physical_rows, logical_rows, seed, device):
+    def __init__(self, physical_rows, logical_rows, seed, device, host_state=False):
         super().__init__()
         self.rank = dist.get_rank()
         self.ranks = dist.get_world_size()
@@ -45,12 +45,16 @@ class DeviceEmbedding(torch.nn.Module):
         self.row_indices = self.slots.long() * self.row_stride
         generator = torch.Generator().manual_seed(seed + self.rank)
         initial = torch.randn(self.logical_local_rows, WIDTH, generator=generator) * 0.02
-        self.initial_bytes = initial.to(torch.float8_e4m3fn).view(torch.uint8).to(device)
+        storage = torch.device("cpu") if host_state else device
+        self.storage_indices = self.row_indices.to(storage)
+        self.initial_bytes = initial.to(torch.float8_e4m3fn).view(torch.uint8).to(storage)
         # Keep rank-local W/M in state_dict just as a training checkpoint requires.
-        self.register_buffer("weight", torch.zeros((physical_rows, WIDTH), dtype=torch.uint8, device=device))
-        self.weight.index_copy_(0, self.row_indices, self.initial_bytes)
-        self.register_buffer("momentum", torch.zeros_like(self.weight, dtype=torch.float32))
-        self.register_buffer("gradient", torch.empty_like(self.weight, dtype=torch.bfloat16), persistent=False)
+        self.register_buffer("weight", torch.zeros((physical_rows, WIDTH), dtype=torch.uint8,
+                                                   device=storage, pin_memory=host_state))
+        self.weight.index_copy_(0, self.storage_indices, self.initial_bytes)
+        self.register_buffer("momentum", torch.zeros_like(self.weight, dtype=torch.float32, pin_memory=host_state))
+        self.register_buffer("gradient", torch.empty(self.weight.shape, dtype=torch.bfloat16, device=device),
+                             persistent=False)
 
     def forward(self, ids):
         local_ids = ids.flatten().to(torch.int32)
@@ -58,7 +62,8 @@ class DeviceEmbedding(torch.nn.Module):
         owners = global_ids.remainder(self.ranks)
         slots = torch.div(global_ids, self.ranks, rounding_mode="floor").to(torch.int32)
         is_owned = owners == self.rank
-        raw = self.weight.index_select(0, slots * self.row_stride)
+        indices = (slots * self.row_stride).to(self.weight.device)
+        raw = self.weight.index_select(0, indices).to(ids.device)
         rows = raw.view(torch.float8_e4m3fn).float()
         rows.masked_fill_(~is_owned[:, None], 0)
         dist.all_reduce(rows)
@@ -80,8 +85,8 @@ class DeviceEmbedding(torch.nn.Module):
         return self.gradient
 
     def snapshot(self, keep):
-        logical_weight = self.weight.index_select(0, self.row_indices)
-        logical_momentum = self.momentum.index_select(0, self.row_indices)
+        logical_weight = self.weight.index_select(0, self.storage_indices)
+        logical_momentum = self.momentum.index_select(0, self.storage_indices)
         logical_mask = keep.index_select(0, self.row_indices)
         changed = (logical_weight != self.initial_bytes).sum()
         unexpected_kept = keep.sum() - logical_mask.sum()
@@ -89,18 +94,21 @@ class DeviceEmbedding(torch.nn.Module):
                 changed.item(), unexpected_kept.item())
 
 
-def build_trajectory(args, device):
+def build_trajectory(args, device, host_state=False):
     model, _, _ = build(None, args.seed, layers=args.layers, engram_layers=args.engram_layers,
                         dim=args.dim, sequence_length=args.sequence_length,
                         hash_vocab=449 if len(args.engram_layers) > 1 else 479)
     set_ops_backend_config({"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"})
+    modules = [model.model.layers[layer_id].engram for layer_id in args.engram_layers]
+    sizes = [module.embed.num_embeddings for module in modules]
+    for module in modules:
+        module.embed = torch.nn.Identity()
+    model.to(device)
     tables = []
-    for index, layer_id in enumerate(args.engram_layers):
-        module = model.model.layers[layer_id].engram
-        table = DeviceEmbedding(args.rows, module.embed.num_embeddings, args.seed + 8192 * index, device)
+    for index, (module, size) in enumerate(zip(modules, sizes, strict=True)):
+        table = DeviceEmbedding(args.rows, size, args.seed + 8192 * index, device, host_state)
         module.embed = table
         tables.append(table)
-    model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.0, foreach=False)
     return model, tables, optimizer
 
@@ -113,9 +121,11 @@ def evaluate(model, batches):
     return loss.item() / dist.get_world_size()
 
 
-def train_step(model, tables, optimizer, ids, mode, chunk_rows):
+def train_step(model, tables, optimizer, ids, mode, chunk_rows, table_update=None, memory_log=None):
     dist.barrier()
     torch.npu.synchronize()
+    if memory_log is not None:
+        torch.npu.reset_peak_memory_stats()
     started = time.perf_counter_ns()
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -129,19 +139,27 @@ def train_step(model, tables, optimizer, ids, mode, chunk_rows):
             parameter.grad.div_(dist.get_world_size())
     torch.npu.synchronize()
     resident = torch.npu.memory_allocated()
+    if memory_log is not None:
+        before_update = torch.npu.max_memory_allocated(), torch.npu.max_memory_reserved()
     torch.npu.reset_peak_memory_stats()
     update_started = time.perf_counter_ns()
     with torch.no_grad():
-        keep = [
-            update_table(mode, (table.weight.view(torch.float8_e4m3fn), table.momentum, table.gradient), chunk_rows)
-            for table in tables
-        ]
+        if table_update is None:
+            keep = [update_table(mode, (t.weight.view(torch.float8_e4m3fn), t.momentum, t.gradient),
+                                 chunk_rows) for t in tables]
+        else:
+            keep = [table_update(t) for t in tables]
     torch.npu.synchronize()
     updated = time.perf_counter_ns()
     extra_bytes = torch.npu.max_memory_allocated() - resident
     optimizer.step()
     torch.npu.synchronize()
     completed = time.perf_counter_ns()
+    if memory_log is not None:
+        peaks = torch.tensor([max(before_update[0], torch.npu.max_memory_allocated()),
+                              max(before_update[1], torch.npu.max_memory_reserved())], device=ids.device)
+        dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
+        memory_log["allocated"], memory_log["reserved"] = peaks.tolist()
     values = loss.detach().float()
     dist.all_reduce(values)
     measurements = torch.tensor([updated - update_started, completed - started, extra_bytes], device=ids.device)
