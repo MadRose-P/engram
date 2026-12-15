@@ -1,0 +1,255 @@
+"""Four-rank PTB language modelling with native FSDPTurbo host lookup and 256-wide offloaded updates."""
+import argparse
+import gc
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import sys
+
+from benchmark_sinkhorn_local import bind_rank
+
+if __name__ == '__main__':
+    if sys.argv[1:2] != ['--bound']:
+        bind_rank(__file__)
+    sys.argv.pop(1)
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch_npu
+from tokenizers import Tokenizer, models
+from transformers import PreTrainedTokenizerFast
+from benchmark_sinkhorn_offload_training import update_shard
+from compare_sinkhorn_tilelang_training import train_step
+from fsdp_turbo.models.deepseek.deepseek_v41.adapter import _build_deepseek_v41_model, initialize_deepseek_v41_model
+from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram import build_compressed_token_map
+from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
+from fsdp_turbo.ops.registry import set_ops_backend_config
+from sinkhorn_tilelang_update import RECIPE, WIDTH
+
+
+def digest(tensor):
+    data = tensor.detach().contiguous().view(torch.uint8).cpu().numpy()
+    return hashlib.sha256(memoryview(data)).hexdigest()
+
+
+def corpus(root):
+    def words(split):
+        path = root / f'ptb.{split}.txt'
+        return [w for line in path.read_text().splitlines() for w in (*line.split(), '<eos>')]
+    train = words('train')
+    vocab = {w: i for i, w in enumerate(sorted(set(train)))}
+    unk = vocab['<unk>']
+    return vocab, {name: torch.tensor([vocab.get(w, unk) for w in src]) for name, src in
+                   [('train', train), ('valid', words('valid')), ('test', words('test'))]}
+
+
+def batches(tokens, batch, length, device, steps=None):
+    # Adjacent blocks share one context word. Score every next word exactly once in full evaluation.
+    per_step = dist.get_world_size() * batch * length
+    total = math.ceil((len(tokens) - 1) / per_step) if steps is None else steps
+    if steps is not None and steps * per_step + 1 > len(tokens):
+        raise ValueError('training schedule exceeds one pass through PTB')
+    positions = torch.arange(length + 1) + (dist.get_rank() * batch + torch.arange(batch))[:, None] * length
+    result = []
+    for i in range(total):
+        idx = positions + i * per_step
+        result.append((tokens[idx.clamp_max(len(tokens) - 1)].to(device), (idx[:, 1:] < len(tokens)).to(device)))
+    return result
+
+
+def initialize_table(table, checkpoint, source_layer, out):
+    index = json.loads((checkpoint / 'model.safetensors.index.json').read_text())['weight_map']
+    key = f'layers.{source_layer}.engram.embed.'
+    file = checkpoint / index[key + 'weight']
+    with file.open('rb') as f:
+        size = int.from_bytes(f.read(8), 'little')
+        hdr = json.loads(f.read(size))
+    def array(name, dtype):
+        spec = hdr[key + name]
+        if spec['dtype'] != dtype:
+            raise ValueError(f'Unexpected checkpoint format {spec}')
+        return np.memmap(file, dtype='uint8', mode='c', offset=8 + size + spec['data_offsets'][0], shape=tuple(spec['shape']))
+    weights, scales = array('weight', 'F8_E4M3'), array('scale', 'F8_E8M0')
+    start = len(weights) * dist.get_rank() // dist.get_world_size()
+    for offset in range(0, table.local_rows, 8192):
+        end = min(offset + 8192, table.local_rows)
+        rows = slice(start + offset, start + end)
+        raw = torch.from_numpy(weights[rows]).view(torch.float8_e4m3fn).float().view(-1, 8, 32)
+        exp = torch.from_numpy(scales[rows]).int()
+        if (exp == 255).any():
+            raise ValueError('NaN block scale in source weights')
+        decoded = torch.ldexp(raw, (exp - 127).unsqueeze(-1)).reshape(-1, WIDTH)
+        if not decoded.isfinite().all() or decoded.abs().max() > 448:
+            raise ValueError('Unexpected value outside finite unscaled FP8 range')
+        quant = decoded.to(torch.float8_e4m3fn)
+        out[offset:end].copy_(quant.view(torch.uint8))
+        table.weight.data[offset:end].copy_(quant.float())
+    return [start, start + table.local_rows]
+
+
+class State:
+    def __init__(self, table, checkpoint, layer, device):
+        self.table = table
+        shape = (table.local_rows, WIDTH)
+        self.weight = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
+        self.momentum = torch.zeros(shape, dtype=torch.float32, pin_memory=True)
+        self.gradient = torch.empty(shape, dtype=torch.bfloat16, device=device)
+        self.source_range = initialize_table(table, checkpoint, layer, self.weight)
+        self.seen = torch.zeros(shape[0], dtype=torch.bool)
+
+    def collect_gradient(self):
+        sparse = self.table.pending_sparse_grad().coalesce()
+        indices = sparse.indices()[0]
+        self.seen[indices] = True
+        grad = sparse.values().div(dist.get_world_size()).to(torch.bfloat16)
+        self.gradient.zero_()
+        self.gradient.index_copy_(0, indices.to(self.gradient.device), grad.to(self.gradient.device))
+        self.table.clear_sparse_gradient()
+
+    def update(self, mode):
+        mask = update_shard(self, mode)
+        # Same stream orders D2H weight commit before retrieving the update mask.
+        changed = mask.cpu().nonzero().flatten()
+        rows = self.weight.index_select(0, changed).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
+        self.table.weight.data.index_copy_(0, changed, rows)
+        return mask
+
+
+def build(args, vocab, device, mesh):
+    torch.manual_seed(args.seed)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='<unk>')))
+    _, compressed = build_compressed_token_map(tokenizer)
+    layers = (1, 4)
+    rows = args.rows * dist.get_world_size()
+    cfg = ModelArgs(max_batch_size=args.batch, max_seq_len=args.length + 1, vocab_size=len(vocab), dim=256,
+                    moe_inter_dim=512, n_layers=6, n_mtp_layers=0, n_heads=4, n_routed_experts=4,
+                    n_activated_experts=2, q_lora_rank=64, head_dim=64, rope_head_dim=32, o_groups=1,
+                    o_lora_rank=64, window_size=args.length + 1, compress_ratios=(0,) * 6, kv_source_layers=(),
+                    index_source_layers=(), original_seq_len=0, engram_layer_ids=layers, engram_max_ngram_size=3,
+                    engram_num_embeddings=(rows, rows), engram_vocab_size=rows // 4 - 256, engram_n_heads=2,
+                    engram_head_dim=WIDTH, engram_compressed_vocab_size=compressed)
+    model = _build_deepseek_v41_model(cfg, tokenizer=tokenizer)
+    initialize_deepseek_v41_model(model)
+    set_ops_backend_config({'mhc_pre_sinkhorn_premix': 'eager', 'mhc_post': 'eager'})
+    modules = [model.model.layers[i].engram for i in layers]
+    tables = [m.embed for m in modules]
+    for m in modules:
+        m.embed = torch.nn.Identity()
+    model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0005, weight_decay=0.0, foreach=False)
+    for m, t in zip(modules, tables, strict=True):
+        t.shard_(mesh)
+        m.embed = t
+    states = [State(t, args.checkpoint, i, device) for t, i in zip(tables, (1, 14), strict=True)]
+    return model, states, optimizer
+
+
+@torch.no_grad()
+def evaluate(model, data, device):
+    model.eval()
+    tally = torch.zeros(4, dtype=torch.float64, device='cpu')
+    predictions = hashlib.sha256()
+    for ids, mask in data:
+        logits = model(input_ids=ids).logits[:, :-1].float()
+        targets = ids[:, 1:].contiguous()
+        loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction='none').view_as(targets)
+        top = logits.topk(5).indices
+        hit = top == targets.unsqueeze(-1)
+        sums = torch.stack([(loss * mask).sum(), (hit[:, :, 0] & mask).sum(), (hit.any(-1) & mask).sum(), mask.sum()])
+        tally += sums.detach().cpu().double()
+        predictions.update(top[:, :, 0].cpu().contiguous().numpy()[mask.cpu().numpy()].tobytes())
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, (tally.tolist(), predictions.hexdigest()))
+    loss, top1, top5, count = [sum(v) for v in zip(*(x[0] for x in gathered), strict=True)]
+    return dict(words=int(count), nll=loss/count, perplexity=math.exp(loss/count), top1=top1/count, top5=top5/count,
+                prediction_sha256_by_rank=[x[1] for x in gathered])
+
+
+def state_signature(model, states):
+    params = hashlib.sha256()
+    for name, p in model.named_parameters():
+        if getattr(p, '_engram_host_offload', False):
+            continue
+        params.update(name.encode())
+        params.update(bytes.fromhex(digest(p)))
+    local = dict(backbone=params.hexdigest(), tables=[dict(weight=digest(s.weight), momentum=digest(s.momentum),
+                 lookup_bf16=digest(s.table.weight), seen=int(s.seen.sum()), source_range=s.source_range) for s in states])
+    result = [None] * dist.get_world_size()
+    dist.all_gather_object(result, local)
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--ptb', type=Path, required=True)
+    p.add_argument('--checkpoint', type=Path, required=True)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--rows', type=int, default=3_000_000)
+    p.add_argument('--steps', type=int, default=256)
+    p.add_argument('--batch', type=int, default=4)
+    p.add_argument('--length', type=int, default=128)
+    p.add_argument('--seed', type=int, default=1541)
+    p.add_argument('--valid-batches', type=int, default=8)
+    p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
+    args = p.parse_args()
+    device = torch.device('npu', int(os.environ['LOCAL_RANK']))
+    torch.npu.set_device(device)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    dist.init_process_group('hccl', device_id=device)
+    try:
+        assert dist.get_world_size() == 4
+        mesh = dist.device_mesh.DeviceMesh.from_group(dist.group.WORLD, 'npu')
+        vocab, splits = corpus(args.ptb)
+        train = batches(splits['train'], args.batch, args.length, device, args.steps)
+        valid = batches(splits['valid'], args.batch, args.length, device)[:args.valid_batches]
+        test = batches(splits['test'], args.batch, args.length, device)
+        result = dict(seed=args.seed, device=torch.npu.get_device_name(), cards=os.environ['ASCEND_RT_VISIBLE_DEVICES'],
+                      torch=str(torch.__version__), torch_npu=torch_npu.__version__, recipe=RECIPE, vocab=len(vocab),
+                      data_sha256={k:hashlib.sha256((args.ptb / f'ptb.{k}.txt').read_bytes()).hexdigest() for k in splits},
+                      words_per_step=args.batch*args.length*4, split_words={k:len(v) for k,v in splits.items()}, runs=[])
+        def save():
+            if dist.get_rank() == 0:
+                args.output.write_text(json.dumps(result, indent=2)+'\n')
+        for mode in args.modes:
+            model, states, opt = build(args, vocab, device, mesh)
+            run = dict(mode=mode, rows_per_rank=states[0].weight.shape[0],
+                       backbone_parameters=sum(p.numel() for group in opt.param_groups for p in group['params']),
+                       records=[], validation={}, initial_state=state_signature(model, states))
+            result['runs'].append(run)
+            run['validation'][0] = evaluate(model, valid, device)
+            save()
+            for i,(ids, _) in enumerate(train, 1):
+                mem = {}
+                loss, upd, wall, extra, masks = train_step(model, states, opt, ids, mode, None,
+                                                          table_update=lambda t:t.update(mode), memory_log=mem)
+                del masks
+                if not math.isfinite(loss):
+                    raise RuntimeError(f'Non-finite training loss at {i}')
+                run['records'].append(dict(step=i, loss=loss, update_ms=upd, step_ms=wall, peak_bytes=mem['allocated']))
+                if i % 32 == 0 or i == len(train):
+                    run['validation'][i] = evaluate(model, valid, device)
+                    save()
+                    if dist.get_rank()==0:
+                        print(mode,i,loss,run['validation'][i]['perplexity'], flush=True)
+            run['test'] = evaluate(model, test, device)
+            run['final_state'] = state_signature(model, states)
+            timed = run['records'][min(8,len(train)//4):]
+            run['timing'] = dict(p50_ms=statistics.median(r['step_ms'] for r in timed),
+                                 p95_ms=sorted(r['step_ms'] for r in timed)[math.ceil(.95*len(timed))-1],
+                                 words_per_s=result['words_per_step']*1000/statistics.mean(r['step_ms'] for r in timed),
+                                 update_p50_ms=statistics.median(r['update_ms'] for r in timed),
+                                 peak_bytes=max(r['peak_bytes'] for r in timed))
+            save()
+            del model, states, opt
+            gc.collect()
+            torch.npu.empty_cache()
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == '__main__':
+    main()
