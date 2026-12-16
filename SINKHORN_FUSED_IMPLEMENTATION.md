@@ -131,15 +131,15 @@ $$
 
 中间两种 step 各取同一训练步内五次调用的中位数。最后两行各取一次调用，官方 finalize 只生成 FP32 方向，随后还有单独的权重转换和写回任务。融合 writeback 一次完成了整段更新。各 PIPE 可重叠，表中百分比为各自的活跃时间占比。MTE2、MTE3 对应这些向量核从 HBM 读入和写回 HBM 的搬运流水，传输字节数需用另一个指标衡量。[两层全部 48 次 Sinkhorn 核调用的 PIPE 计数](validation/sinkhorn_ptb_pipe.csv)
 
-实验服务器的采集目录是实验账号主目录下的 `engram-pipe-dec16/`。仓库也保存了可直接导入 MindStudio Insight 的 profiling 数据。
+下面两个 ZIP 都是本项目实测输出的 profiling 数据。下载到本机并解压，用已有的 MindStudio Insight 导入对应文件。服务器上也有同一份采集，位于实验账号主目录下的 `engram-pipe-dec16/`。[四卡整步及官方用例采集包](validation/profiling/mindstudio-training.zip) · [单核 PIPE 流水采集包](validation/profiling/mindstudio-pipe-kernels.zip)
 
-| 要看的内容 | 仓库中的文件 | 在哪里看 |
+| 要看的内容 | 压缩包及其中的入口 | 在哪里看 |
 | --- | --- | --- |
-| 四卡训练整步，比较相同大小的表 | [官方对照数据库](validation/profiling/ptb/baseline/ascend_pytorch_profiler_0.db) · [融合版数据库](validation/profiling/ptb/fused_prepare_writeback/ascend_pytorch_profiler_0.db) | 在时间线上对齐同层的 `Engram/SinkhornMomentum`，查看设备核和前后的整片搬运 |
-| 官方仓库原样执行的数值用例 | [官方用例数据库](validation/profiling/official-source/msprof_20261216010858.db) | 按 `engram_sinkhorn` 搜索。五个官方用例设备任务均含 AIV PIPE 计数 |
-| 单个核内部的流水交叠 | [按设备核名排列的 BIN 文件](validation/profiling/kernels) | 导入目标核目录下的 `visualize_data.bin`，展开 SCALAR、VECTOR、MTE2、MTE3 泳道 |
+| 四卡训练整步，比较同样大小的表 | `mindstudio-training.zip` 内的 `ptb/baseline/` 和 `ptb/fused_prepare_writeback/`，各有一个 `ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_0.db` | 在 MindStudio Insight 时间线上对齐同层的 `Engram/SinkhornMomentum`，查看设备核和前后的整片搬运 |
+| 官方仓库原样执行的数值用例 | 同一压缩包内的 `official-source/PROF_*/msprof_*.db` | 按 `engram_sinkhorn` 搜索。五个官方用例设备任务均含 AIV PIPE 计数 |
+| 单个核内部的流水交叠 | `mindstudio-pipe-kernels.zip` 内按设备核名分目录，各有 `visualize_data.bin` 和 `trace.json` | 在 MindStudio Insight 导入对应核的 BIN，展开向量核的 SCALAR、VECTOR、MTE2、MTE3 泳道 |
 
-单核流水用 `msprof op --aic-metrics=PipeTimeline` 在单卡另采。准备、行归一化和写回使用 32,768 行 × 256 维，以便逐块查看，局部列归约使用每核一行的统计量。采集器提示部分核超过 108 个 sub-block，动态插桩可能漏记部分子块。官方动量核另有通道报告丢数，核内时间线可用于查看已采到的重叠片段。服务器上各核的 `run.log` 保留了采集器提示。观察 300 万行分片的耗时、主机搬运及跨卡等待时，使用上表的四卡训练数据库。
+单核流水用 `msprof op --aic-metrics=PipeTimeline` 在单卡另采。准备、行归一化和写回使用 32,768 行 × 256 维，以便逐块查看，局部列归约使用每核一行的统计量。采集器提示部分核超过 108 个 sub-block，动态插桩可能漏记部分子块。官方动量核另有通道报告丢数，核内时间线可用于查看已采到的重叠片段。包内各核的 `run.log` 保留了采集器提示。观察 300 万行分片的耗时、主机搬运及跨卡等待时，使用上表的四卡训练数据库。
 
 ### 单表卸载实验
 
