@@ -141,25 +141,42 @@ def train_step(model, tables, optimizer, ids, mode, chunk_rows, table_update=Non
     resident = torch.npu.memory_allocated()
     if memory_log is not None:
         before_update = torch.npu.max_memory_allocated(), torch.npu.max_memory_reserved()
+    table_allocated = []
+    table_reserved = []
     torch.npu.reset_peak_memory_stats()
     update_started = time.perf_counter_ns()
     with torch.no_grad():
-        if table_update is None:
-            keep = [update_table(mode, (t.weight.view(torch.float8_e4m3fn), t.momentum, t.gradient),
-                                 chunk_rows) for t in tables]
-        else:
-            keep = [table_update(t) for t in tables]
+        keep = []
+        for table in tables:
+            if table_allocated:
+                torch.npu.reset_peak_memory_stats()
+            if table_update is None:
+                mask = update_table(mode, (table.weight.view(torch.float8_e4m3fn), table.momentum,
+                                           table.gradient), chunk_rows)
+            else:
+                mask = table_update(table)
+            keep.append(mask)
+            if memory_log is not None:
+                table_allocated.append(torch.npu.max_memory_allocated())
+                table_reserved.append(torch.npu.max_memory_reserved())
     torch.npu.synchronize()
     updated = time.perf_counter_ns()
-    extra_bytes = torch.npu.max_memory_allocated() - resident
+    update_peak = max([torch.npu.max_memory_allocated(), *table_allocated])
+    extra_bytes = update_peak - resident
+    if memory_log is not None:
+        update_reserved = max([torch.npu.max_memory_reserved(), *table_reserved])
     optimizer.step()
     torch.npu.synchronize()
     completed = time.perf_counter_ns()
     if memory_log is not None:
-        peaks = torch.tensor([max(before_update[0], torch.npu.max_memory_allocated()),
-                              max(before_update[1], torch.npu.max_memory_reserved())], device=ids.device)
+        peaks = torch.tensor([max(before_update[0], update_peak, torch.npu.max_memory_allocated()),
+                              max(before_update[1], update_reserved, torch.npu.max_memory_reserved()),
+                              resident, update_peak, update_reserved, *table_allocated], device=ids.device)
         dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
-        memory_log["allocated"], memory_log["reserved"] = peaks.tolist()
+        allocated, reserved, before, update_allocated, update_reserved, *by_table = peaks.tolist()
+        memory_log.update(allocated=allocated, reserved=reserved, before_update_allocated=before,
+                          update_allocated=update_allocated, update_reserved=update_reserved,
+                          table_allocated=by_table)
     values = loss.detach().float()
     dist.all_reduce(values)
     measurements = torch.tensor([updated - update_started, completed - started, extra_bytes], device=ids.device)

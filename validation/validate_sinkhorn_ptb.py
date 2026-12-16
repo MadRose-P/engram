@@ -272,7 +272,13 @@ def main():
                 del masks
                 if not math.isfinite(loss):
                     raise RuntimeError(f'Non-finite training loss at {i}')
-                run['records'].append(dict(step=i, loss=loss, update_ms=upd, step_ms=wall, peak_bytes=mem['allocated']))
+                run['records'].append(dict(step=i, loss=loss, update_ms=upd, step_ms=wall,
+                                           peak_bytes=mem['allocated'], before_update_bytes=mem['before_update_allocated'],
+                                           update_peak_bytes=mem['update_allocated'], update_extra_bytes=extra,
+                                           update_peak_reserved_bytes=mem['update_reserved'],
+                                           update_peak_bytes_by_layer={
+                                               s.table.layer_id: peak for s, peak in
+                                               zip(states, mem['table_allocated'], strict=True)}))
                 if i % 32 == 0 or i == len(train):
                     run['validation'][i] = evaluate(model, valid, device)
                     save()
