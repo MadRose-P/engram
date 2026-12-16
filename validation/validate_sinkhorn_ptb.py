@@ -94,7 +94,7 @@ def initialize_table(table, checkpoint, source_layer, out):
 
 
 class State:
-    def __init__(self, table, checkpoint, layer, device):
+    def __init__(self, table, checkpoint, layer, device, count_rows=False):
         self.table = table
         shape = (table.local_rows, WIDTH)
         self.weight = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
@@ -102,12 +102,19 @@ class State:
         self.gradient = torch.empty(shape, dtype=torch.bfloat16, device=device)
         self.source_range = initialize_table(table, checkpoint, layer, self.weight)
         self.seen = torch.zeros(shape[0], dtype=torch.bool)
+        self.count_rows = count_rows
+        if count_rows:
+            self.ever_kept = torch.zeros_like(self.seen)
+            self.ever_changed = torch.zeros_like(self.seen)
 
     def collect_gradient(self):
         sparse = self.table.pending_sparse_grad().coalesce()
         indices = sparse.indices()[0]
         self.seen[indices] = True
         grad = sparse.values().div(dist.get_world_size()).to(torch.bfloat16)
+        if self.count_rows:
+            self.touched_count = indices.numel()
+            self.nonzero_rows = indices[grad.ne(0).any(dim=1)]
         self.gradient.zero_()
         self.gradient.index_copy_(0, indices.to(self.gradient.device), grad.to(self.gradient.device))
         self.table.clear_sparse_gradient()
@@ -117,11 +124,23 @@ class State:
         label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
         with label:
             # The blocking mask copy on the same stream waits for the W/M commit.
-            changed = mask.cpu()
+            keep = mask.cpu()
             started = time.perf_counter_ns() if refresh_times is not None else None
-            changed = changed.nonzero().flatten()
-            rows = self.weight.index_select(0, changed).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
-            self.table.weight.data.index_copy_(0, changed, rows)
+            kept_indices = keep.nonzero().flatten()
+            rows = self.weight.index_select(0, kept_indices).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
+            if self.count_rows:
+                # The host lookup still contains the previous FP8 values expanded exactly to BF16.
+                previous = self.table.weight.data.index_select(0, kept_indices)
+                changed_indices = kept_indices[rows.ne(previous).any(dim=1)]
+                self.ever_kept[kept_indices] = True
+                self.ever_changed[changed_indices] = True
+                self.row_counts = dict(
+                    touched=self.touched_count, nonzero_gradient=self.nonzero_rows.numel(),
+                    kept=kept_indices.numel(), kept_with_nonzero_gradient=int(keep[self.nonzero_rows].sum()),
+                    changed=changed_indices.numel(), ever_touched=int(self.seen.sum()),
+                    ever_kept=int(self.ever_kept.sum()), ever_changed=int(self.ever_changed.sum()),
+                )
+            self.table.weight.data.index_copy_(0, kept_indices, rows)
             if refresh_times is not None:
                 refresh_times.append((time.perf_counter_ns() - started) / 1e6)
         return mask
@@ -152,7 +171,7 @@ def build(args, vocab, device, mesh):
     for m, t in zip(modules, tables, strict=True):
         t.shard_(mesh)
         m.embed = t
-    states = [State(t, args.checkpoint, i, device) for t, i in zip(tables, (1, 14), strict=True)]
+    states = [State(t, args.checkpoint, i, device, args.row_counts) for t, i in zip(tables, (1, 14), strict=True)]
     return model, states, optimizer
 
 
@@ -235,6 +254,7 @@ def main():
     p.add_argument('--valid-batches', type=int, default=8)
     p.add_argument('--trace-dir', type=Path, help='Run separate device-event samples and export a rank-0 device trace')
     p.add_argument('--pipe', action='store_true', help='Collect per-kernel PipeUtilization counters in the rank-0 trace')
+    p.add_argument('--row-counts', action='store_true', help='Record per-rank touched, threshold-kept and changed rows')
     p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
     if args.pipe and args.trace_dir is None:
@@ -279,6 +299,11 @@ def main():
                                            update_peak_bytes_by_layer={
                                                s.table.layer_id: peak for s, peak in
                                                zip(states, mem['table_allocated'], strict=True)}))
+                if args.row_counts:
+                    local = {s.table.layer_id: s.row_counts for s in states}
+                    by_rank = [None] * dist.get_world_size()
+                    dist.all_gather_object(by_rank, local)
+                    run['records'][-1]['row_counts_by_rank'] = by_rank
                 if i % 32 == 0 or i == len(train):
                     run['validation'][i] = evaluate(model, valid, device)
                     save()
