@@ -63,14 +63,22 @@ def update_shard(table, kernel, events=None, trace=False):
     return keep
 
 
-def profile_context(directory, name):
+def profile_context(directory, name, *, pipe=False):
     if directory is None or dist.get_rank() != 0:
         return nullcontext()
     directory.mkdir(parents=True, exist_ok=True)
     profiler = torch_npu.profiler
+    config = None
+    if pipe:
+        config = profiler._ExperimentalConfig(
+            profiler_level=profiler.ProfilerLevel.Level1,
+            aic_metrics=profiler.AiCMetrics.PipeUtilization,
+            export_type=[profiler.ExportType.Db, profiler.ExportType.Text],
+        )
     return profiler.profile(
         activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
         on_trace_ready=profiler.tensorboard_trace_handler(str(directory / name)),
+        experimental_config=config,
     )
 
 

@@ -8,16 +8,21 @@
 
 ~~~mermaid
 flowchart TD
-    G["NPU 上的 BF16 梯度 G"] --> P["更新 M 并求每行初始范数"]
-    DDR["CPU 锁页内存中的 FP8 W 和 FP32 M"] -->|"W/M 上卡"| P
-    P --> T["标量 AllReduce，生成保留行掩码"]
+    DDR["CPU 锁页 DDR 中的 FP8 W 和 FP32 M"] -->|"每表每卡，整片上卡"| HBM["本卡 HBM，暂存 W/M 整片"]
+    G["本卡 HBM 中的 BF16 梯度 G 整片"] -->|"HBM → UB，每核每块最多 16 行"| P["在片上更新 M，顺手算行范数"]
+    HBM -->|"准备核只取 M，每块最多 16 行"| P
+    P -->|"每块写回新 M 和行范数"| S["本卡 HBM 中的新 M 和每行一个范数"]
+    S --> T["标量 AllReduce，生成保留行掩码"]
     T --> N["每轮重建方向并做行归一化"]
     N --> R["按核、按卡加总列平方和"]
     R --> C["更新 256 维列缩放"]
     C -->|"重复至五轮结束"| N
     C -->|"第 11 次归一化"| F["重建方向，更新并压回 FP8 W"]
-    F -->|"W/M 写回主机"| BF["按掩码刷新 BF16 查表副本"]
+    HBM -->|"最终写回核才读 W"| F
+    F -->|"本表整片更新结束，W/M 从 HBM 回 DDR"| BF["按掩码刷新 BF16 查表副本"]
 ~~~
+
+以单表单卡 300 万行 × 256 维为例，H2D 一次暂存本分片的 W（0.768 GB）和 M（3.072 GB），G（1.536 GB）已经在 HBM，合计 5.376 GB。准备核的一个满块是 16 行 × 256 维，从 HBM 向 UB 读入 8 KiB 的 BF16 G 和 16 KiB 的 FP32 M，在片上更新后向 HBM 写回 16 KiB 的新 M 和 64 字节的行范数。各向量核并行处理自己的块，准备核为这些缓冲设置了双缓冲。直到本分片完成最终 FP8 写回，才向 DDR 提交整片新 W 和 M。主机与设备间每个方向的逻辑载荷各为 3.840 GB，底层 DMA 可以拆成多个任务。[主机分片的分配](validation/validate_sinkhorn_ptb.py#L96) · [整片传输](validation/benchmark_sinkhorn_offload_training.py#L43) · [16 行块的读写](validation/sinkhorn_tilelang_recompute.py#L229)
 
 ## 一张表在官方对照里怎样更新
 
@@ -31,17 +36,20 @@ flowchart TD
 
 官方调用里，初始 A 还活着时，最后一段会同时持有 FP32 最终方向和 FP32 权重工作张量。三个矩阵各约 3.072 GB，合计约 9.216 GB，解释了 PTB 整步峰值减少 9.23 GB 的主要来源。这个估算反映的是同时存活的张量大小。HBM 实际流量取决于读写次数和硬件行为。
 
-进入双表更新窗口时，两张 BF16 梯度合计约 3.072 GB，本层 W/M 暂存约 3.840 GB，两部分已经占约 6.913 GB。再加上主干、行统计和临时缓冲，PTB 融合路径的整步峰值为 7.16 GB。单张表只计本表 W/G/M 约为 5.377 GB，两个口径对应不同的内存生命周期。[双表实测](SINKHORN_PTB_VALIDATION.md#四卡实测结果)
+以单卡 6 GB 为预算，先看更新时同时存活哪些张量。300 万行的单表 W/G/M 就占 5.376 GB。独立单表更新实测，官方对照张量峰值为 **14.650 GB**，融合版为 **5.420 GB**，后者距 6 GB 约有 0.58 GB 余量。进入四卡双表 PTB 的更新窗口时，每卡有两张 BF16 梯度合计约 3.072 GB，加上当前层的 W/M 约 3.840 GB。按实际补齐到 3,000,320 行计算，这三份张量就占 **6.913 GB**，已超过 6 GB。再加上主干、行统计和其他临时缓冲，双表训练整步实测张量峰值为 **7.16 GB**。继续减小 UB 的 16 行块不会缩小同时存活的 HBM 整片。[单表更新实测](validation/sinkhorn_dense_writeback_results.json) · [双表训练实测](SINKHORN_PTB_VALIDATION.md#四卡实测结果)
 
 ## 第一步融合动量更新与筛行准备
 
-每个元素按以下顺序用 FP32 计算。先更新记入下一步的动量，再构造供本步归一化的方向。这里 A 是本步的临时量。
+先看一张卡上的一张表。约 300 万行按**行**切块，每行的 256 个维度都交给同一个向量核。本层 W/M 从主机上卡后，准备核每次从本卡 HBM 取最多 16 行到片上，算完再取下一块。官方核也按块执行。两套实现的区别在于，哪些结果需要写回 HBM 留给下一个核。
 
-~~~text
-scaled_g = (1 - beta) * FP32(G)
-M_new    = beta * M_old + scaled_g
-A        = beta * M_new + scaled_g
-~~~
+沿着官方的 Nesterov 公式看，第 $i$ 行的梯度是 $G_i$，上一步留下的动量是 $M_{t-1,i}$。先更新本步动量，再用新动量构造初始方向。下式按元素用 FP32 计算。
+
+$$
+M_{t,i}=\beta M_{t-1,i}+(1-\beta)G_i,\qquad
+A_i=\beta M_{t,i}+(1-\beta)G_i .
+$$
+
+官方动量核把 $M_t$ 和整张 $A$ 都写回 HBM，后面的核可以直接读 $A_i$。融合准备核算出同一行 $A_i$，当场求出行范数，再写回 $M_{t,i}$ 和一个范数。处理完 300 万行，筛行只需读约 12 MB 的范数。假如保存整张 $A$，需要 $3{,}000{,}000\times256\times4=3.072$ GB。
 
 `get_momentum_norm_kernel` 给每个向量核分配 16 行一个 tile，用双缓冲交错搬运与向量计算。每行 256 维分四段，每段 64 个元素。核内读取 G 和旧 M，沿用官方 `vmadd` 更新 M 的顺序，再用 `vaxpy` 生成 A。每段累加 A 的平方，按 `(0 + 2) + (1 + 3)` 的树顺序合并四段，做行内求和与开方。A 留在该核的向量计算过程中，核只把新 M 和每行一个范数 `length[i]` 写回 HBM。保留这个算术顺序也保留了各条指令的舍入点，便于对照阈值附近和 FP8 舍入附近的输入。[动量与行范数核](validation/sinkhorn_tilelang_recompute.py#L208)
 
@@ -49,7 +57,13 @@ A        = beta * M_new + scaled_g
 
 ## 中间五轮如何用重计算换掉大矩阵
 
-这一轮更新中，G 的内容与刚存下的 `M_new` 已经确定。每圈重新算 `A = (1 - beta) × FP32(G) + beta × M_new` 就能得到这一行的初始方向。归一化历史分别用两个数组存储，行缩放 `r[i]` 和列缩放 `c[j]`。两者合起来表示对 A 已经执行的归一化。
+本训练步余下的计算一直读取同一份 $G$ 和 $M_t$。每次轮到第 $i$ 行，就用上面的第二条公式重建同一个 $A_i$。之前各轮的行缩放累乘在 $r_i$ 里，列缩放累乘在 $c_j$ 里。于是第 $i$ 行第 $j$ 个维度当前的值随时能在片上还原为
+
+$$
+x_{ij}=r_i\,A_{ij}\,c_j .
+$$
+
+初始 $r_i$ 取筛行掩码的 0 或 1，所有 $c_j$ 从 1 开始。一轮先用整行的 256 个值算行范数，再用归一化后的值累加每列的平方和。
 
 ~~~text
 对每行 i
@@ -67,7 +81,30 @@ c[j] = c[j] / (sqrt(global_sums[j]) + eps)
 
 向量核以 256 行为批次调度并设置四级缓冲，在 Unified Buffer 里用 `matrix_ub[256]` 暂存当前行。第一遍重建该行的方向、施加行列缩放并求行范数，第二遍读片上的这一行，乘倒数并直接累加列平方。更新后的行缩放回写 HBM。当前核还写出每行一个 `row_norm`，后续阶段只读取累计的行缩放。每张表先做一次阈值标量归约，再做五次列向量归约。最后一次行归一化在写回核内完成，对应配置的 K=11。[核内 UB 和回写](validation/sinkhorn_tilelang_recompute.py#L57)
 
+### 两张卡，三行数据，手算到下一轮
+
+把 256 维缩成 2 维，设三行都通过筛选，手算时略去 $\epsilon$。卡 0 负责前两行，卡 1 负责第三行。第一轮的 $r_i$ 和 $c_j$ 都是 1，因此当前行就是从 $G_i$ 和 $M_{t,i}$ 重建的 $A_i$。
+
+| 所在卡 | 重建的 $A_i$ | 行范数 | 行归一化后的值 | 加进本卡列累加器的数 |
+| --- | --- | ---: | --- | --- |
+| 卡 0 | $(3,4)$ | 5 | $(3/5,4/5)$ | $(9/25,16/25)$ |
+| 卡 0 | $(4,3)$ | 5 | $(4/5,3/5)$ | $(16/25,9/25)$ |
+| 卡 1 | $(0,5)$ | 5 | $(0,1)$ | $(0,1)$ |
+
+卡 0 把自己两行按列加起来，提交 $(1,1)$。卡 1 提交 $(0,1)$。AllReduce 求和后，两卡都拿到 $(1,2)$。接下来每张卡自己算列缩放，第一列乘 $1/\sqrt{1}=1$，第二列乘 $1/\sqrt{2}$。到这里三行各自的 $r_i=1/5$，两卡都有 $c=(1,1/\sqrt{2})$。在实际 256 维的表上，每卡每轮提交的就是一行 256 个 FP32，共 1 KiB。
+
+下一轮再看卡 0 的第一行。核读这行的 $G$ 和 $M_t$，重新得到 $(3,4)$，乘上保存的行缩放和列缩放，得到 $(3/5,\;4/(5\sqrt{2}))$。这就是下一次行归一化的输入。这个例子也说明了为什么按块扫描可以节省显存，以及为什么一个块不能独自跑完五轮。第一行在第二轮要用的 $1/\sqrt{2}$ 包含了卡 1 上第三行的贡献。
+
 ## 最后一轮如何直接写回 FP8
+
+五轮行、列归一化共十次。第十一次只做行归一化。取一块最多 16 行，对每行再次重建 $A_i$ 和当前的 $x_i$，然后按公式生成最终方向并更新权重。
+
+$$
+D_i=\frac{\sqrt{256}}{\lVert x_i\rVert_2+\epsilon}\,x_i,\qquad
+W_i\leftarrow\operatorname{FP8}\!\left(\operatorname{clip}(W_i-\mathrm{lr}\,\gamma D_i,-448,448)\right).
+$$
+
+数一行数据在一个训练步里的经历，$M_t$ **只更新一次**。初始方向 $A_i$ **共计算七次**，准备阶段一次、五轮各一次、最终写回一次。每次算出的方向只活到当前核用完这行。最后一次连 $D_i$ 和用于更新的 FP32 权重也留在片上，写回 HBM 的是更新后的 FP8 权重。
 
 `get_writeback_kernel` 同样按 16 行分 tile、双缓冲。读 G、已更新的 M、旧 FP8 W，以及累计的行列缩放。每行在核内重建 A 后，按官方 256 维 finalizer 的归约树求行范数。把每个坐标乘以 `sqrt(256) / (norm + eps)` 得到最终方向 D。随后在同一核内把旧 W 从 E4M3FN 解包为 FP32，用 `vaxpy` 执行 `W - (lr × gamma) × D`，限幅到 `[-448, 448]`，转换为 FP8，直接写回原来的 W。D 与转换后的 FP32 权重计算都留在这个核里。[原地 FP8 写回核](validation/sinkhorn_tilelang_recompute.py#L138) · [写回调用和步长](validation/sinkhorn_tilelang_update.py#L103)
 
@@ -80,6 +117,31 @@ c[j] = c[j] / (sqrt(global_sums[j]) + eps)
 - 四卡稠密更新对比了最终 FP8 W、FP32 M 与保留行掩码。256 步 PTB 主机卸载训练对比了逐步 loss、预测及末步全量状态摘要。验证范围是这里的精度组合和测试分片。[稠密更新对照](validation/sinkhorn_dense_writeback_results.json) · [PTB 对照](SINKHORN_PTB_VALIDATION.md)
 
 ## 设备 profiling
+
+### 在 MindStudio 查看 PIPE
+
+2026-12-16 用四卡双表 PTB 的同一配置重跑官方对照和双融合，在第 18 步对 rank 0 启用 `Level1` 和 `PipeUtilization`。每卡每表 3,000,320 行 × 256 维。时间线可定位查表、主干计算、H2D、更新、HCCL 和 D2H。在 MindStudio Insight 导入对应的 `ascend_pytorch_profiler_0.db`，搜索 `Engram/layer_1` 或 `Engram/layer_4` 定位单表窗口，按下表核名查看 AIV 的 Vector、Scalar、MTE2、MTE3 指标。同目录的 `kernel_details.csv` 也有这些计数。旧采集目录 `engram-quality/ptb-profile-dec15` 使用 Level0，只记录任务时间线。
+
+| 第 1 层设备核 | 调用耗时 | Vector | MTE2 | MTE3 |
+| --- | ---: | ---: | ---: | ---: |
+| 官方 `engram_sinkhorn_step_kernel_asc_kernel` | 6.396 ms | 79.0% | 99.9% | 0.8% |
+| 融合 `recompute_step_kernel_kernel` | 6.693 ms | 82.7% | 99.9% | 0.8% |
+| 官方 `engram_sinkhorn_finalize_kernel_asc_kernel` | 6.647 ms | 65.6% | 99.9% | 81.2% |
+| 融合 `writeback_kernel` | 2.749 ms | 97.9% | 82.9% | 33.8% |
+
+中间两种 step 各取同一训练步内五次调用的中位数。最后两行各取一次调用，官方 finalize 只生成 FP32 方向，随后还有单独的权重转换和写回任务。融合 writeback 一次完成了整段更新。各 PIPE 可重叠，表中百分比为各自的活跃时间占比。MTE2、MTE3 对应这些向量核从 HBM 读入和写回 HBM 的搬运流水，传输字节数需用另一个指标衡量。[两层全部 48 次 Sinkhorn 核调用的 PIPE 计数](validation/sinkhorn_ptb_pipe.csv)
+
+本次采集保存在实验服务器上实验账号主目录下的 `engram-pipe-dec16/`。取到本机后先解压，再按观察目的打开文件。
+
+| 要看的内容 | 压缩包及其中的入口 | 在哪里看 |
+| --- | --- | --- |
+| 四卡训练整步，比较同样大小的表 | `mindstudio-training.zip` 内的 `ptb/baseline/` 和 `ptb/fused_prepare_writeback/`，各有一个 `ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_0.db` | 在 MindStudio Insight 时间线上对齐同层的 `Engram/SinkhornMomentum`，查看设备核和前后的整片搬运 |
+| 官方仓库原样执行的数值用例 | 同一压缩包内的 `official-source/PROF_*/msprof_*.db` | 按 `engram_sinkhorn` 搜索。五个官方用例设备任务均含 AIV PIPE 计数 |
+| 单个核内部的流水交叠 | `mindstudio-pipe-kernels.zip` 内按设备核名分目录，各有 `visualize_data.bin` 和 `trace.json` | 在 MindStudio Insight 导入对应核的 BIN，展开向量核的 SCALAR、VECTOR、MTE2、MTE3 泳道 |
+
+单核流水用 `msprof op --aic-metrics=PipeTimeline` 在单卡另采。准备、行归一化和写回使用 32,768 行 × 256 维，以便逐块查看，局部列归约使用每核一行的统计量。采集器提示部分核超过 108 个 sub-block，动态插桩可能漏记部分子块。官方动量核另有通道报告丢数，核内时间线可用于查看已采到的重叠片段。包内各核的 `run.log` 保留了采集器提示。观察 300 万行分片的耗时、主机搬运及跨卡等待时，使用上表的四卡训练数据库。
+
+### 单表卸载实验
 
 此前已采集两层主干、单张满尺寸表的四卡卸载 trace。该实验中每卡每方向搬运 3.840 GB。设备事件按每步每阶段的最慢 rank 取 P50。[完整阶段结果](SINKHORN_OFFLOAD_VALUE.md#四卡卸载训练和-profiling-结果) · [基线设备时间线](validation/sinkhorn_offload_trace_baseline.csv) · [融合版设备时间线](validation/sinkhorn_offload_trace_fused_prepare_writeback.csv)
 
@@ -140,6 +202,8 @@ TK_TEST_LEVEL=1 msprof --output="$TRACE_DIR" --task-time=on --ai-core=off \
   -k 'not 5120'
 ```
 
+12 月 16 日的 PIPE 版沿用同一组用例，把上面命令中的 `--ai-core=off` 改为 `--ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization`。预热运行和带采集的运行各有 5 个用例通过。
+
 ### 双表 PTB profiling 的复现方式
 
 在 PTB 环境中，先设置数据目录、模型目录、结果 JSON 和 trace 目录。脚本以相同顺序回放最后 5 个 batch 来采事件，再单独采一条时间线。[PTB 环境和输入](SINKHORN_PTB_VALIDATION.md#复现)
@@ -147,5 +211,5 @@ TK_TEST_LEVEL=1 msprof --output="$TRACE_DIR" --task-time=on --ai-core=off \
 ```bash
 npu-run submit 4 --minutes 20 -- torchrun --standalone --nproc-per-node=4 \
   validation/validate_sinkhorn_ptb.py --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" \
-  --steps 12 --valid-batches 1 --output "$PROFILE_JSON" --trace-dir "$TRACE_DIR"
+  --steps 12 --valid-batches 1 --output "$PROFILE_JSON" --trace-dir "$TRACE_DIR" --pipe
 ```

@@ -191,7 +191,7 @@ def state_signature(model, states):
     return result
 
 
-def profile_updates(model, states, optimizer, train, mode, trace_dir):
+def profile_updates(model, states, optimizer, train, mode, trace_dir, *, pipe=False):
     samples = []
     for ids, _ in train[-5:]:
         tables = []
@@ -215,7 +215,7 @@ def profile_updates(model, states, optimizer, train, mode, trace_dir):
         with torch.profiler.record_function(f'Engram/layer_{state.table.layer_id}'):
             return state.update(mode, trace=True)
 
-    with profile_context(trace_dir, mode):
+    with profile_context(trace_dir, mode, pipe=pipe):
         train_step(model, states, optimizer, train[-1][0], mode, None, table_update=trace_update)
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, samples)
@@ -234,8 +234,11 @@ def main():
     p.add_argument('--seed', type=int, default=1541)
     p.add_argument('--valid-batches', type=int, default=8)
     p.add_argument('--trace-dir', type=Path, help='Run separate device-event samples and export a rank-0 device trace')
+    p.add_argument('--pipe', action='store_true', help='Collect per-kernel PipeUtilization counters in the rank-0 trace')
     p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
+    if args.pipe and args.trace_dir is None:
+        p.error('--pipe requires --trace-dir')
     device = torch.device('npu', int(os.environ['LOCAL_RANK']))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -287,7 +290,8 @@ def main():
             if args.trace_dir is not None:
                 if dist.get_rank() == 0:
                     print(f'Profiling {mode}', flush=True)
-                run['profile_samples_ms_by_rank'] = profile_updates(model, states, opt, train, mode, args.trace_dir)
+                run['profile_samples_ms_by_rank'] = profile_updates(
+                    model, states, opt, train, mode, args.trace_dir, pipe=args.pipe)
                 save()
             del model, states, opt
             gc.collect()
