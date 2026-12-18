@@ -11,7 +11,7 @@ import statistics
 import sys
 import time
 
-from benchmark_sinkhorn_local import bind_rank
+from benchmark_sinkhorn_local import bind_rank, visible_devices
 
 if __name__ == '__main__':
     if sys.argv[1:2] != ['--bound']:
@@ -30,7 +30,7 @@ from fsdp_turbo.models.deepseek.deepseek_v41.adapter import _build_deepseek_v41_
 from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram import build_compressed_token_map
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 from fsdp_turbo.ops.registry import set_ops_backend_config
-from sinkhorn_tilelang_update import RECIPE, WIDTH
+from sinkhorn_tilelang_update import RECIPE, WEIGHT_STEP, WIDTH
 
 
 def digest(tensor):
@@ -119,7 +119,7 @@ class State:
         self.gradient.index_copy_(0, indices.to(self.gradient.device), grad.to(self.gradient.device))
         self.table.clear_sparse_gradient()
 
-    def update(self, mode, events=None, refresh_times=None, trace=False):
+    def update(self, mode, events=None, refresh_times=None, trace=False, probe=False):
         mask = update_shard(self, mode, events=events, trace=trace)
         label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
         with label:
@@ -128,6 +128,8 @@ class State:
             started = time.perf_counter_ns() if refresh_times is not None else None
             kept_indices = keep.nonzero().flatten()
             rows = self.weight.index_select(0, kept_indices).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
+            if probe:
+                self.probe = probe_rounding(self, kept_indices, rows)
             if self.count_rows:
                 # The host lookup still contains the previous FP8 values expanded exactly to BF16.
                 previous = self.table.weight.data.index_select(0, kept_indices)
@@ -144,6 +146,35 @@ class State:
             if refresh_times is not None:
                 refresh_times.append((time.perf_counter_ns() - started) / 1e6)
         return mask
+
+
+def probe_rounding(state, indices, stored):
+    """Replay only the kept rows in FP32. This diagnostic never writes optimizer state."""
+    beta, _, eps, k = RECIPE
+    device = state.gradient.device
+    old = state.table.weight.detach().index_select(0, indices).float()
+    g = state.gradient.index_select(0, indices.to(device)).float()
+    m = state.momentum.index_select(0, indices).to(device)
+    x = g.mul_(1 - beta).add_(m, alpha=beta)
+    for _ in range(k // 2):
+        x.div_(torch.linalg.vector_norm(x, dim=1, keepdim=True) + eps)
+        energy = x.square().sum(dim=0)
+        dist.all_reduce(energy)
+        x.div_(energy.sqrt_().add_(eps))
+    x.div_(torch.linalg.vector_norm(x, dim=1, keepdim=True) + eps)
+    direction = x.mul_(math.sqrt(WIDTH)).cpu()
+    if not torch.isfinite(direction).all():
+        raise ArithmeticError("Nonfinite FP32 direction in rounding probe")
+    stats = dict(kept=len(indices), actual_changed=int(stored.ne(old).any(dim=1).sum()),
+                 max_abs_delta=float((direction * WEIGHT_STEP).abs().max()) if len(indices) else 0.,
+                 replay=[])
+    # The paper uses 5x the base learning rate and a 0.18 correction.
+    for step in (WEIGHT_STEP, 2.6e-4 * 5 * .18, .0005 * 5 * .18):
+        value = old - direction * step
+        fp8 = value.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+        stats['replay'].append(dict(step=step, fp32_changed=int(value.ne(old).any(dim=1).sum()),
+                                    fp8_changed=int(fp8.ne(old).any(dim=1).sum())))
+    return stats
 
 
 def build(args, vocab, device, mesh):
@@ -255,6 +286,7 @@ def main():
     p.add_argument('--trace-dir', type=Path, help='Run separate device-event samples and export a rank-0 device trace')
     p.add_argument('--pipe', action='store_true', help='Collect per-kernel PipeUtilization counters in the rank-0 trace')
     p.add_argument('--row-counts', action='store_true', help='Record per-rank touched, threshold-kept and changed rows')
+    p.add_argument('--probe-first-step', action='store_true', help='Replay first-step rounding on kept rows outside steady-state timings')
     p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
     if args.pipe and args.trace_dir is None:
@@ -270,7 +302,7 @@ def main():
         train = batches(splits['train'], args.batch, args.length, device, args.steps)
         valid = batches(splits['valid'], args.batch, args.length, device)[:args.valid_batches]
         test = batches(splits['test'], args.batch, args.length, device)
-        result = dict(seed=args.seed, device=torch.npu.get_device_name(), cards=os.environ['ASCEND_RT_VISIBLE_DEVICES'],
+        result = dict(seed=args.seed, device=torch.npu.get_device_name(), cards=visible_devices(),
                       torch=str(torch.__version__), torch_npu=torch_npu.__version__, recipe=RECIPE, vocab=len(vocab),
                       data_sha256={k:hashlib.sha256((args.ptb / f'ptb.{k}.txt').read_bytes()).hexdigest() for k in splits},
                       words_per_step=args.batch*args.length*4, split_words={k:len(v) for k,v in splits.items()}, runs=[])
@@ -287,9 +319,13 @@ def main():
             save()
             for i,(ids, _) in enumerate(train, 1):
                 mem = {}
+                probe = args.probe_first_step and i == 1
                 loss, upd, wall, extra, masks = train_step(model, states, opt, ids, mode, None,
-                                                          table_update=lambda t:t.update(mode), memory_log=mem)
+                                                          table_update=lambda t:t.update(mode, probe=probe), memory_log=mem)
                 del masks
+                if probe:
+                    run['first_step_probe'] = [None] * dist.get_world_size()
+                    dist.all_gather_object(run['first_step_probe'], {s.table.layer_id: s.probe for s in states})
                 if not math.isfinite(loss):
                     raise RuntimeError(f'Non-finite training loss at {i}')
                 run['records'].append(dict(step=i, loss=loss, update_ms=upd, step_ms=wall,

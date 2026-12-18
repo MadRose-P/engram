@@ -8,7 +8,7 @@ from pathlib import Path
 import statistics
 import sys
 
-from benchmark_sinkhorn_local import bind_rank
+from benchmark_sinkhorn_local import bind_rank, visible_devices
 
 if __name__ == "__main__":
     if sys.argv[1:2] != ["--bound"]:
@@ -105,7 +105,7 @@ def run(args, device):
     dist.all_gather_object(cpu_affinity, sorted(os.sched_getaffinity(0)))
     result = dict(ranks=ranks, rows_per_rank=args.rows, width=WIDTH, seed=args.seed, recipe=RECIPE,
                   torch=str(torch.__version__), torch_npu=torch_npu.__version__, device=torch.npu.get_device_name(),
-                  cards=os.environ["ASCEND_RT_VISIBLE_DEVICES"], cpu_affinity=cpu_affinity,
+                  cards=visible_devices(), cpu_affinity=cpu_affinity,
                   steps=args.steps, warmup=args.warmup, predicted_tokens_per_step=predicted_tokens,
                   update_bytes_per_direction_ddr=args.rows * WIDTH * 5, runs=[])
     references = []
