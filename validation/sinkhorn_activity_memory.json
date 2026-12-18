@@ -1,0 +1,842 @@
+{
+  "device": "Ascend950DT_9582",
+  "ranks": 4,
+  "torch": "2.10.0+cpu",
+  "torch_npu": "2.10.0.post7",
+  "tilelang": "0.1.16",
+  "rows_per_rank": 3000320,
+  "width": 256,
+  "recipe": [
+    0.95,
+    0.001,
+    1e-20,
+    11
+  ],
+  "weight_step": 0.00017999999999999998,
+  "seed": 1541,
+  "repeats": 2,
+  "warmup": 1,
+  "devices": "2,3,4,5",
+  "cases": [
+    {
+      "gradient_rows_per_rank": 1800,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 2400256,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2802123776,
+              2802123776
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15097397248,
+              15097397248
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2802123776,
+              2802123776
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5880414208,
+              5880414208
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 1800,
+      "history_only_rows_per_rank": 223224,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15057551360,
+              15057551360
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5840568320,
+              5840568320
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 2700288,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2958140416,
+              2958140416
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15254683648,
+              15254683648
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2958140416,
+              2958140416
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              6037700608,
+              6037700608
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 30003,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15212740608,
+              15212740608
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5995757568,
+              5995757568
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1569592320,
+              1569592320
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1569592320,
+              1569592320
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 1500160,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2334073856,
+              2334073856
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              2334073856,
+              2334073856
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 225024,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1671430656,
+              1671430656
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              14732492800,
+              14732492800
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1671430656,
+              1671430656
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5515509760,
+              5515509760
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 3000320,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              3115205632,
+              3115205632
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15409872896,
+              15409872896
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              3115205632,
+              3115205632
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              6192889856,
+              6192889856
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 1800,
+      "history_only_rows_per_rank": 2698488,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14650455552,
+              14650455552
+            ],
+            "reserved_peak_bytes": [
+              15365832704,
+              15365832704
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              6148849664,
+              6148849664
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              14651037184,
+              14651037184
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1554927104,
+              1554927104
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gradient_rows_per_rank": 0,
+      "history_only_rows_per_rank": 0,
+      "memory": {
+        "hbm": {
+          "baseline": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              14651037696,
+              14651037696
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "through_fill_peak_bytes": [
+              5377622528,
+              5377622528
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        },
+        "ddr": {
+          "baseline": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1537213440,
+              1537213440
+            ],
+            "peak_bytes": [
+              14651037696,
+              14651037696
+            ],
+            "reserved_peak_bytes": [
+              14667481088,
+              14667481088
+            ]
+          },
+          "fused_prepare_writeback": {
+            "before_bytes": [
+              1537212928,
+              1537212928
+            ],
+            "through_fill_peak_bytes": [
+              1537213440,
+              1537213440
+            ],
+            "peak_bytes": [
+              5421472256,
+              5421472256
+            ],
+            "reserved_peak_bytes": [
+              5437915136,
+              5437915136
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

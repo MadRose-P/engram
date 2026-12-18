@@ -43,7 +43,7 @@
 
 ## 模型和数据
 
-“缩比”指用 FSDPTurbo 的 DeepSeek-V4.1 文本模型实现创建一个较小的训练模型。下表左列数据来自服务器检查点 `DeepSeek-V4.1-Flash-1017/config.json` 的 `text_config` 和权重索引，右列来自实测驱动的配置与分片形状。[实验模型和权重装载代码](validation/validate_sinkhorn_ptb.py#L130)
+“缩比”指用 FSDPTurbo 的 DeepSeek-V4.1 文本模型实现创建一个较小的训练模型。下表左列数据来自服务器检查点 `DeepSeek-V4.1-Flash-1017/config.json` 的 `text_config` 和权重索引，右列来自实测驱动的配置与分片形状。[实验模型](validation/validate_sinkhorn_ptb.py#L193) · [权重装载](validation/validate_sinkhorn_ptb.py#L66)
 
 | 配置 | 服务器上的原检查点 | 四卡 PTB 训练 |
 | --- | ---: | ---: |

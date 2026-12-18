@@ -149,7 +149,7 @@ class State:
 
 
 def probe_rounding(state, indices, stored):
-    """Replay only the kept rows in FP32. This diagnostic never writes optimizer state."""
+    """Replay kept rows in FP32 without modifying optimizer state or lookup data."""
     beta, _, eps, k = RECIPE
     device = state.gradient.device
     old = state.table.weight.detach().index_select(0, indices).float()
@@ -165,9 +165,22 @@ def probe_rounding(state, indices, stored):
     direction = x.mul_(math.sqrt(WIDTH)).cpu()
     if not torch.isfinite(direction).all():
         raise ArithmeticError("Nonfinite FP32 direction in rounding probe")
-    stats = dict(kept=len(indices), actual_changed=int(stored.ne(old).any(dim=1).sum()),
-                 max_abs_delta=float((direction * WEIGHT_STEP).abs().max()) if len(indices) else 0.,
+    delta = direction * WEIGHT_STEP
+    changed = stored.ne(old)
+    stats = dict(kept=len(indices), actual_changed=int(changed.any(dim=1).sum()),
+                 actual_changed_elements=int(changed.sum()), max_abs_delta=float(delta.abs().max()) if len(indices) else 0.,
                  replay=[])
+    if len(indices):
+        def sample(flat_index):
+            row, col = divmod(int(flat_index), WIDTH)
+            local = int(indices[row])
+            return dict(local_row=local, table_row=state.table.row_start + local, column=col,
+                        old=float(old[row, col]), delta=float(delta[row, col]),
+                        fp32=float(old[row, col] - delta[row, col]), actual_fp8=float(stored[row, col]),
+                        gradient_nonzero=bool(state.gradient[local].ne(0).any()))
+        stats["largest_update"] = sample(delta.abs().argmax())
+        if stats["actual_changed"]:
+            stats["first_change"] = sample(changed.flatten().to(torch.uint8).argmax())
     # The paper uses 5x the base learning rate and a 0.18 correction.
     for step in (WEIGHT_STEP, 2.6e-4 * 5 * .18, .0005 * 5 * .18):
         value = old - direction * step
@@ -287,10 +300,14 @@ def main():
     p.add_argument('--pipe', action='store_true', help='Collect per-kernel PipeUtilization counters in the rank-0 trace')
     p.add_argument('--row-counts', action='store_true', help='Record per-rank touched, threshold-kept and changed rows')
     p.add_argument('--probe-first-step', action='store_true', help='Replay first-step rounding on kept rows outside steady-state timings')
+    p.add_argument('--probe-steps', type=int, nargs='+', default=[],
+                   help='Replay FP32 rounding on specific steps (diagnostic run, not for timing)')
     p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
     if args.pipe and args.trace_dir is None:
         p.error('--pipe requires --trace-dir')
+    if any(i < 1 or i > args.steps for i in args.probe_steps):
+        p.error('--probe-steps must be between 1 and --steps')
     device = torch.device('npu', int(os.environ['LOCAL_RANK']))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -319,13 +336,17 @@ def main():
             save()
             for i,(ids, _) in enumerate(train, 1):
                 mem = {}
-                probe = args.probe_first_step and i == 1
+                probe = (args.probe_first_step and i == 1) or i in args.probe_steps
                 loss, upd, wall, extra, masks = train_step(model, states, opt, ids, mode, None,
                                                           table_update=lambda t:t.update(mode, probe=probe), memory_log=mem)
                 del masks
                 if probe:
-                    run['first_step_probe'] = [None] * dist.get_world_size()
-                    dist.all_gather_object(run['first_step_probe'], {s.table.layer_id: s.probe for s in states})
+                    samples = [None] * dist.get_world_size()
+                    dist.all_gather_object(samples, {s.table.layer_id: s.probe for s in states})
+                    if i == 1:
+                        run['first_step_probe'] = samples
+                    else:
+                        run.setdefault('rounding_by_step', {})[i] = samples
                 if not math.isfinite(loss):
                     raise RuntimeError(f'Non-finite training loss at {i}')
                 run['records'].append(dict(step=i, loss=loss, update_ms=upd, step_ms=wall,
