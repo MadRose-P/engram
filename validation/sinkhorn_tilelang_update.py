@@ -30,10 +30,16 @@ def reconstruct(gradient, momentum, beta):
 
 
 def update_chunked(weight, momentum, grad, chunk_rows, mode, *, group=None, global_rows=None,
-                   recipe=RECIPE, weight_step=WEIGHT_STEP, phase_end=None):
+                   recipe=RECIPE, weight_step=WEIGHT_STEP, phase_end=None, host_master=None):
     """Update an unpadded HBM row shard. Pass its shard group and true global row count."""
     beta, tau, eps, k = recipe
     rows = weight.size(0)
+    if host_master is not None and (
+        mode != "fused_prepare_writeback" or host_master.shape != weight.shape
+        or host_master.dtype != torch.float32 or host_master.device.type != "cpu"
+        or not host_master.is_contiguous() or not host_master.is_pinned()
+    ):
+        raise ValueError("expected a contiguous, pinned FP32 host master for double fusion")
     fused_writeback = mode in ("fused_writeback", "fused_prepare_writeback")
     fused_row = mode == "fused_recompute" or fused_writeback
     blocks = [slice(start, min(start + chunk_rows, rows)) for start in range(0, rows, chunk_rows)]
@@ -104,7 +110,18 @@ def update_chunked(weight, momentum, grad, chunk_rows, mode, *, group=None, glob
     if phase_end is not None:
         phase_end()
     if fused_writeback:
-        if rows:
+        if rows and host_master is not None:
+            # One reusable device buffer. Same-stream copies serialize reuse and
+            # commit the master before the next step reads it from the CPU.
+            finish = get_writeback_kernel(WIDTH, eps, beta, num_cores, True)
+            staging = momentum.new_empty((min(chunk_rows, rows), WIDTH))
+            for block in blocks:
+                current = staging[:block.stop - block.start]
+                current.copy_(host_master[block], non_blocking=True)
+                finish(grad[block], momentum[block], current, row_scale[block], col_scale, -weight_step)
+                weight[block].copy_(current)
+                host_master[block].copy_(current, non_blocking=True)
+        elif rows:
             finish = get_writeback_kernel(WIDTH, eps, beta, num_cores)
             finish(grad, momentum, weight, row_scale, col_scale, -weight_step)
         return keep

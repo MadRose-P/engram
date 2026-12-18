@@ -63,7 +63,7 @@ def batches(tokens, batch, length, device, steps=None):
     return result
 
 
-def initialize_table(table, checkpoint, source_layer, out):
+def checkpoint_arrays(checkpoint, source_layer):
     index = json.loads((checkpoint / 'model.safetensors.index.json').read_text())['weight_map']
     key = f'layers.{source_layer}.engram.embed.'
     file = checkpoint / index[key + 'weight']
@@ -75,7 +75,11 @@ def initialize_table(table, checkpoint, source_layer, out):
         if spec['dtype'] != dtype:
             raise ValueError(f'Unexpected checkpoint format {spec}')
         return np.memmap(file, dtype='uint8', mode='c', offset=8 + size + spec['data_offsets'][0], shape=tuple(spec['shape']))
-    weights, scales = array('weight', 'F8_E4M3'), array('scale', 'F8_E8M0')
+    return array('weight', 'F8_E4M3'), array('scale', 'F8_E8M0')
+
+
+def initialize_table(table, checkpoint, source_layer, out):
+    weights, scales = checkpoint_arrays(checkpoint, source_layer)
     start = len(weights) * dist.get_rank() // dist.get_world_size()
     for offset in range(0, table.local_rows, 8192):
         end = min(offset + 8192, table.local_rows)
@@ -107,6 +111,13 @@ class State:
             self.ever_kept = torch.zeros_like(self.seen)
             self.ever_changed = torch.zeros_like(self.seen)
 
+    def init_master(self):
+        # All groups start from the same quantized values, including subnormals.
+        self.master = torch.empty(self.weight.shape, dtype=torch.float32, pin_memory=True)
+        for start in range(0, len(self.weight), 16384):
+            block = slice(start, start + 16384)
+            self.master[block].copy_(self.weight[block].view(torch.float8_e4m3fn).float())
+
     def collect_gradient(self):
         sparse = self.table.pending_sparse_grad().coalesce()
         indices = sparse.indices()[0]
@@ -120,6 +131,9 @@ class State:
         self.table.clear_sparse_gradient()
 
     def update(self, mode, events=None, refresh_times=None, trace=False, probe=False):
+        if mode == 'frozen':
+            # Preserve lookup, backward and gradient collection. No W/M change.
+            return None
         mask = update_shard(self, mode, events=events, trace=trace)
         label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
         with label:
@@ -148,11 +162,10 @@ class State:
         return mask
 
 
-def probe_rounding(state, indices, stored):
-    """Replay kept rows in FP32 without modifying optimizer state or lookup data."""
+def replay_direction(state, indices):
+    """Recompute the normalized FP32 direction from G and the new momentum."""
     beta, _, eps, k = RECIPE
     device = state.gradient.device
-    old = state.table.weight.detach().index_select(0, indices).float()
     g = state.gradient.index_select(0, indices.to(device)).float()
     m = state.momentum.index_select(0, indices).to(device)
     x = g.mul_(1 - beta).add_(m, alpha=beta)
@@ -165,6 +178,13 @@ def probe_rounding(state, indices, stored):
     direction = x.mul_(math.sqrt(WIDTH)).cpu()
     if not torch.isfinite(direction).all():
         raise ArithmeticError("Nonfinite FP32 direction in rounding probe")
+    return direction
+
+
+def probe_rounding(state, indices, stored):
+    """Replay kept rows in FP32 without modifying optimizer state or lookup data."""
+    direction = replay_direction(state, indices)
+    old = state.table.weight.detach().index_select(0, indices).float()
     delta = direction * WEIGHT_STEP
     changed = stored.ne(old)
     stats = dict(kept=len(indices), actual_changed=int(changed.any(dim=1).sum()),
@@ -190,16 +210,15 @@ def probe_rounding(state, indices, stored):
     return stats
 
 
-def build(args, vocab, device, mesh):
+def build(args, vocab, device, mesh, *, depth=6, layers=(1, 4)):
     torch.manual_seed(args.seed)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='<unk>')))
     _, compressed = build_compressed_token_map(tokenizer)
-    layers = (1, 4)
     rows = args.rows * dist.get_world_size()
     cfg = ModelArgs(max_batch_size=args.batch, max_seq_len=args.length + 1, vocab_size=len(vocab), dim=256,
-                    moe_inter_dim=512, n_layers=6, n_mtp_layers=0, n_heads=4, n_routed_experts=4,
+                    moe_inter_dim=512, n_layers=depth, n_mtp_layers=0, n_heads=4, n_routed_experts=4,
                     n_activated_experts=2, q_lora_rank=64, head_dim=64, rope_head_dim=32, o_groups=1,
-                    o_lora_rank=64, window_size=args.length + 1, compress_ratios=(0,) * 6, kv_source_layers=(),
+                    o_lora_rank=64, window_size=args.length + 1, compress_ratios=(0,) * depth, kv_source_layers=(),
                     index_source_layers=(), original_seq_len=0, engram_layer_ids=layers, engram_max_ngram_size=3,
                     engram_num_embeddings=(rows, rows), engram_vocab_size=rows // 4 - 256, engram_n_heads=2,
                     engram_head_dim=WIDTH, engram_compressed_vocab_size=compressed)
@@ -249,9 +268,40 @@ def state_signature(model, states):
         params.update(bytes.fromhex(digest(p)))
     local = dict(backbone=params.hexdigest(), tables=[dict(weight=digest(s.weight), momentum=digest(s.momentum),
                  lookup_bf16=digest(s.table.weight), seen=int(s.seen.sum()), source_range=s.source_range) for s in states])
+    if hasattr(states[0], 'master'):
+        local['masters'] = [digest(s.master) for s in states]
     result = [None] * dist.get_world_size()
     dist.all_gather_object(result, local)
     return result
+
+
+@torch.no_grad()
+def evaluate_initial_tables(model, states, initial, valid, device):
+    """After all training and scoring, swap just the lookup values back to step 0."""
+    local = []
+    for state, original in zip(states, initial, strict=True):
+        changed = elements = master_rows = 0
+        for start in range(0, len(original), 16384):
+            sl = slice(start, start + 16384)
+            old = original[sl].view(torch.float8_e4m3fn).float()
+            new = state.weight[sl].view(torch.float8_e4m3fn).float()
+            if not new.isfinite().all() or not torch.equal(new, state.table.weight[sl].float()):
+                raise RuntimeError("Invalid weight or stale host lookup")
+            if hasattr(state, 'master'):
+                master = state.master[sl]
+                if not torch.equal(new, master.to(torch.float8_e4m3fn).float()):
+                    raise RuntimeError("FP8 weight differs from rounded FP32 master")
+                master_rows += int(master.ne(old).any(dim=1).sum())
+            diff = new.ne(old)
+            changed += int(diff.any(dim=1).sum())
+            elements += int(diff.sum())
+            state.table.weight[sl].copy_(old)
+        local.append(dict(layer=state.table.layer_id, changed_rows=changed, changed_elements=elements))
+        if hasattr(state, 'master'):
+            local[-1]['master_changed_rows'] = master_rows
+    by_rank = [None] * dist.get_world_size()
+    dist.all_gather_object(by_rank, local)
+    return dict(changes_by_rank=by_rank, validation=evaluate(model, valid, device))
 
 
 def profile_updates(model, states, optimizer, train, mode, trace_dir, *, pipe=False):
@@ -302,12 +352,21 @@ def main():
     p.add_argument('--probe-first-step', action='store_true', help='Replay first-step rounding on kept rows outside steady-state timings')
     p.add_argument('--probe-steps', type=int, nargs='+', default=[],
                    help='Replay FP32 rounding on specific steps (diagnostic run, not for timing)')
-    p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback'], default=['baseline','fused_prepare_writeback'])
+    p.add_argument('--compare-initial', action='store_true',
+                   help='After scoring, measure final numeric changes and re-evaluate with initial lookup values')
+    p.add_argument('--modes', nargs='+', choices=['baseline','fused_prepare_writeback','frozen','fp32_master'],
+                   default=['baseline','fused_prepare_writeback'])
     args = p.parse_args()
     if args.pipe and args.trace_dir is None:
         p.error('--pipe requires --trace-dir')
     if any(i < 1 or i > args.steps for i in args.probe_steps):
         p.error('--probe-steps must be between 1 and --steps')
+    if 'frozen' in args.modes and (args.row_counts or args.probe_first_step or args.probe_steps or args.trace_dir):
+        p.error('frozen has no optimizer update to profile or probe')
+    if 'fp32_master' in args.modes and (args.probe_first_step or args.probe_steps):
+        p.error('the rounding probe assumes a directly updated FP8 weight')
+    if args.compare_initial and args.trace_dir:
+        p.error('evaluate the initial tables and profile in separate runs')
     device = torch.device('npu', int(os.environ['LOCAL_RANK']))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -328,6 +387,11 @@ def main():
                 args.output.write_text(json.dumps(result, indent=2)+'\n')
         for mode in args.modes:
             model, states, opt = build(args, vocab, device, mesh)
+            if mode == 'fp32_master':
+                for state in states:
+                    state.init_master()
+                del state
+            initial = [s.weight.clone() for s in states] if args.compare_initial else None
             run = dict(mode=mode, rows_per_rank=states[0].weight.shape[0],
                        backbone_parameters=sum(p.numel() for group in opt.param_groups for p in group['params']),
                        records=[], validation={}, initial_state=state_signature(model, states))
@@ -368,6 +432,9 @@ def main():
                         print(mode,i,loss,run['validation'][i]['perplexity'], flush=True)
             run['test'] = evaluate(model, test, device)
             run['final_state'] = state_signature(model, states)
+            if initial is not None:
+                run['initial_table_control'] = evaluate_initial_tables(model, states, initial, valid, device)
+                del initial
             timed = run['records'][min(8,len(train)//4):]
             run['timing'] = dict(p50_ms=statistics.median(r['step_ms'] for r in timed),
                                  p95_ms=sorted(r['step_ms'] for r in timed)[math.ceil(.95*len(timed))-1],

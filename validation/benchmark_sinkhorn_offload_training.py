@@ -42,8 +42,11 @@ def update_shard(table, kernel, events=None, trace=False):
             events.append(event)
 
     mark()
+    master = table.master if kernel == "fp32_master" else None
     with label("Engram/stage_W_M_H2D"):
-        weight = table.weight.to(device, non_blocking=True)
+        # The master path regenerates the entire FP8 output from the FP32 master.
+        weight = (torch.empty_like(table.weight, device=device) if master is not None
+                  else table.weight.to(device, non_blocking=True))
         momentum = table.momentum.to(device, non_blocking=True)
     mark()
     tensors = (weight.view(torch.float8_e4m3fn), momentum, table.gradient)
@@ -51,6 +54,9 @@ def update_shard(table, kernel, events=None, trace=False):
     with label("Engram/SinkhornMomentum"):
         if kernel == "baseline":
             keep = update(*tensors, RECIPE, phase_end=callback)
+        elif master is not None:
+            keep = update_chunked(*tensors, 131_072, "fused_prepare_writeback",
+                                  phase_end=callback, host_master=master)
         else:
             keep = update_chunked(*tensors, 131_072, kernel, phase_end=callback)
     mark()

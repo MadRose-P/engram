@@ -136,19 +136,21 @@ def get_recompute_step_kernel(
 
 
 @tilelang.jit
-def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: int):
-    """Apply the official final row normalization and write E4M3FN in place."""
+def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: int,
+                         master: bool = False):
+    """Apply the final row normalization to FP8 weights or a streamed FP32 master."""
     assert head_dim == 256
     tile_rows = 16
     lanes = 64
     num_rows = T.dynamic("num_rows")
     alpha = head_dim ** 0.5
+    weight_dtype = T.float32 if master else T.float8_e4m3fn
 
     @T.prim_func
     def writeback(
         gradient: T.Tensor[(num_rows, head_dim), T.bfloat16],
         momentum: T.Tensor[(num_rows, head_dim), T.float32],
-        weight: T.Tensor[(num_rows, head_dim), T.float8_e4m3fn],
+        weight: T.Tensor[(num_rows, head_dim), weight_dtype],
         row_scale: T.Tensor[(num_rows,), T.float32],
         col_scale: T.Tensor[(head_dim,), T.float32],
         negative_step: T.float32,
@@ -156,8 +158,8 @@ def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: 
         with T.Kernel(num_vec_cores) as core_id:
             grad_ub = T.alloc_shared((tile_rows, head_dim), T.bfloat16)
             momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
-            weight_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
-            result_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
+            weight_ub = T.alloc_shared((tile_rows, head_dim), weight_dtype)
+            result_ub = T.alloc_shared((tile_rows, head_dim), weight_dtype)
             rows_ub = T.alloc_shared((tile_rows,), T.float32)
             cols_ub = T.alloc_shared((head_dim,), T.float32)
             T.annotate_buffer_versions({
@@ -196,10 +198,16 @@ def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: 
                         for i in T.unroll(4, explicit=True):
                             offset = i * lanes
                             direction = S.vmul(values[i], factor)
-                            updated = S.vcvt(S.vld(weight_ub[row, offset], dist='UNPK4_B8'), T.float32)
+                            if master:
+                                updated = S.vld(weight_ub[row, offset])
+                            else:
+                                updated = S.vcvt(S.vld(weight_ub[row, offset], dist='UNPK4_B8'), T.float32)
                             S.vaxpy(updated, direction, negative_step)
                             clamped = S.vmins(S.vmaxs(updated, -448.0), 448.0)
-                            S.vsts(result_ub[row, offset], S.vcvt(clamped, T.float8_e4m3fn), dist='PK4_B32')
+                            if master:
+                                S.vsts(result_ub[row, offset], clamped)
+                            else:
+                                S.vsts(result_ub[row, offset], S.vcvt(clamped, T.float8_e4m3fn), dist='PK4_B32')
                 T.copy(result_ub[:count, :], weight[start:start + count, :])
 
     return writeback
