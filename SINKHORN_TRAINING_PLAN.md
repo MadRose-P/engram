@@ -4,6 +4,8 @@
 
 ## 选哪条设备基线
 
+本文是早期验证计划。“全 DDR”指同事版 FP8 全 DDR，权重、梯度和动量都在主机。后续[四种方案](README.md#四种方案)中的官方核·卸载和双融合·卸载将权重、动量放在主机，另在设备预分配 BF16 梯度。比较耗时请按[各自的计时边界](SINKHORN_ACTIVITY.md#覆盖率和计时表怎么读)读取。
+
 **外部实现首选 DeepSeek 官方 TileKernels，完整 DDR 更新的性能基线选同机、同存储方式的 NPU 实现。** 截至 2026-12-09，核查到的官方 Engram 接口包含动量更新、行归一化与列统计、设备内列归约、最终方向缩放，同时有 CUDA 和昇腾实现。官方给出了与 PyTorch 参考逐项比较的测试。用它比较完整优化器时，调用端还要实现全表阈值、按行分片的跨卡求和、迭代调度、量化及学习率写回。报告中应标明这层由谁实现。官方动量核接受 BF16/FP32 梯度，单位 scale 的 FP8 DDR 输入需要显式适配。另有外部使用者公开记录了在 SM120 上运行官方测试时的限制，可据此区分公开使用记录和已验证的硬件范围。[DeepSeek 接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py) · [官方测试](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py) · [外部 GPU 测试记录](https://github.com/deepseek-ai/TileKernels/issues/36)
 
 **NVIDIA NeMo 的 `sinkhorn_balance` 可作为第二份独立数值参考。** 输入给它的是已经算好的二维候选方向。它完成小行屏蔽、交替归一化和按列数平方根缩放。实现保留输入设备，测试支持 CUDA，并接受自定义阈值和轮数。moth 系列作者也有 Intel GPU 训练记录，但采用了排除零行的均值等配方差异，适合作为算法变体对照。[NVIDIA 文档](https://docs.nvidia.com/nemo/emerging-optimizers/latest/apidocs/orthogonalized-optimizers.html) · [NVIDIA CPU/CUDA 测试](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/0e4fbc3bef78ac8845e792561ca377df79be77d2/tests/test_sinkhorn.py) · [个人训练记录](https://huggingface.co/darioooooo0o/tiny-agent-112m)

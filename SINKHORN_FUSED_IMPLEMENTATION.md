@@ -1,10 +1,10 @@
 # 昇腾 Engram SinkhornMomentum 双融合实现
 
-当前路径是 `fused_prepare_writeback`。它把**动量更新与初始行范数**合并到一个核，把**最终行归一化与 FP8 权重写回**合并到另一个核。中间五轮用 BF16 梯度和已更新的 FP32 动量重建当前行的 Nesterov 方向。贯穿整次更新的大状态仍是权重 W、梯度 G、动量 M。每轮另外保留行缩放、列缩放及归约统计。整个分片的 FP32 方向矩阵无需分配。[调度代码](validation/sinkhorn_tilelang_update.py#L32) · [三个昇腾向量核](validation/sinkhorn_tilelang_recompute.py)
+[四种方案](README.md#四种方案)中的双融合·不卸载和双融合·卸载使用同一套设备核（`fused_prepare_writeback`）。它把**动量更新与初始行范数**合并到一个核，把**最终行归一化与 FP8 权重写回**合并到另一个核。中间五轮用 BF16 梯度和已更新的 FP32 动量重建当前行的 Nesterov 方向。贯穿整次更新的大状态仍是权重 W、梯度 G、动量 M。每轮另外保留行缩放、列缩放及归约统计。整个分片的 FP32 方向矩阵无需分配。[调度代码](validation/sinkhorn_tilelang_update.py#L32) · [三个昇腾向量核](validation/sinkhorn_tilelang_recompute.py)
 
 ## 从训练步到更新核
 
-以四卡 PTB 双表实验为例。每张表按行分片，当前 rank 的分片为 3,000,320 行 × 256 维。两张表的 W 和 M 在锁页 DDR 中跨步保存，两张表的稠密 BF16 G 在 NPU 上。前向由 FSDPTurbo 按行号路由并从 CPU 查 BF16 权重，反向按 owner 汇总稀疏梯度，再由测试驱动散写进 G。优化器逐层处理，先把本层 W/M 暂存到 NPU，更新结束后传回主机，最后按有效行掩码刷新 BF16 查表副本。阻塞的掩码回传在相同流上排在 W/M 回写之后，CPU 读取的是新权重。主干用独立的 AdamW。[PTB 的状态和梯度入口](validation/validate_sinkhorn_ptb.py#L100) · [W/M 搬运和核调度](validation/benchmark_sinkhorn_offload_training.py#L30) · [整步计时边界](validation/compare_sinkhorn_tilelang_training.py#L124)
+以四卡 PTB 双表实验的双融合·卸载为例。每张表按行分片，当前 rank 的分片为 3,000,320 行 × 256 维。两张表的 W 和 M 在锁页 DDR 中跨步保存，两张表的稠密 BF16 G 在 NPU 上。前向由 FSDPTurbo 按行号路由并从 CPU 查 BF16 权重，反向按 owner 汇总稀疏梯度，再由测试驱动散写进 G。优化器逐层处理，先把本层 W/M 暂存到 NPU，更新结束后传回主机，最后按有效行掩码刷新 BF16 查表副本。阻塞的掩码回传在相同流上排在 W/M 回写之后，CPU 读取的是新权重。主干用独立的 AdamW。[PTB 的状态和梯度入口](validation/validate_sinkhorn_ptb.py#L100) · [W/M 搬运和核调度](validation/benchmark_sinkhorn_offload_training.py#L30) · [整步计时边界](validation/compare_sinkhorn_tilelang_training.py#L124)
 
 ~~~mermaid
 flowchart TD
@@ -24,23 +24,23 @@ flowchart TD
 
 以单表单卡 300 万行 × 256 维为例，H2D 一次暂存本分片的 W（0.768 GB）和 M（3.072 GB），G（1.536 GB）已经在 HBM，合计 5.376 GB。准备核的一个满块是 16 行 × 256 维，从 HBM 向 UB 读入 8 KiB 的 BF16 G 和 16 KiB 的 FP32 M，在片上更新后向 HBM 写回 16 KiB 的新 M 和 64 字节的行范数。各向量核并行处理自己的块，准备核为这些缓冲设置了双缓冲。直到本分片完成最终 FP8 写回，才向 DDR 提交整片新 W 和 M。主机与设备间每个方向的逻辑载荷各为 3.840 GB，底层 DMA 可以拆成多个任务。[主机分片的分配](validation/validate_sinkhorn_ptb.py#L100) · [整片传输](validation/benchmark_sinkhorn_offload_training.py#L46) · [16 行块的读写](validation/sinkhorn_tilelang_recompute.py#L237)
 
-## 一张表在官方对照里怎样更新
+## 两套核分别向显存写入什么
 
-对照调用 DeepSeek TileKernels 的官方昇腾 momentum、step、step_reduce、finalize 四个核。本项目的 Python 调用方负责全局筛选、HCCL 归约和权重写回。下面用约 300 万行计算逻辑大小，GB 取十进制。[官方核的对照调用](validation/benchmark_sinkhorn_tilelang.py#L31) · [TileKernels 固定版本](https://github.com/deepseek-ai/TileKernels/tree/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18)
+下表沿用 PTB 的两种卸载方案，只看 W/G/M 已上卡后的计算。不卸载时设备核相同。官方核·卸载调用 DeepSeek TileKernels 的官方昇腾 momentum、step、step_reduce、finalize 四个核。本项目的 Python 调用方负责全局筛选、HCCL 归约和权重写回。下面用约 300 万行计算逻辑大小，GB 取十进制。[官方核的对照调用](validation/benchmark_sinkhorn_tilelang.py#L31) · [TileKernels 固定版本](https://github.com/deepseek-ai/TileKernels/tree/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18)
 
-| 阶段 | 官方对照写入 HBM 的内容 | 双融合写入 HBM 的内容 |
+| 阶段 | 官方核·卸载写入 HBM 的内容 | 双融合·卸载写入 HBM 的内容 |
 | --- | --- | --- |
 | 动量准备与筛行 | 原地更新 M，生成约 3.072 GB 的 FP32 初始方向 A。框架读 A 算行范数，再按掩码把被过滤的行清零 | 原地更新 M。每行只写一个 FP32 范数，约 12 MB。用行缩放承载掩码 |
 | 五轮行列归一化 | 每轮读 A，更新行缩放，写各向量核的列平方和 | 每轮读 G 和 M，在片上重建 A，更新行缩放，写各向量核的列平方和 |
 | 最终归一化与更新 | finalize 核写约 3.072 GB 的 FP32 最终方向。框架把 W 转成约 3.072 GB 的 FP32 张量，再更新、限幅并写回 FP8 | 片上完成最后一次行归一化、权重更新、限幅和 FP8 转换，直接覆写 W |
 
-官方调用里，初始 A 还活着时，最后一段会同时持有 FP32 最终方向和 FP32 权重工作张量。三个矩阵各约 3.072 GB，合计约 9.216 GB，解释了 PTB 整步峰值减少 9.23 GB 的主要来源。这个估算反映的是同时存活的张量大小。HBM 实际流量取决于读写次数和硬件行为。
+官方核·卸载中，初始 A 还活着时，最后一段会同时持有 FP32 最终方向和 FP32 权重工作张量。三个矩阵各约 3.072 GB，合计约 9.216 GB，解释了 PTB 整步峰值减少 9.23 GB 的主要来源。这个估算反映的是同时存活的张量大小。HBM 实际流量取决于读写次数和硬件行为。
 
 ### 一张表更新与双表训练的单卡 HBM 峰值
 
-单表实验只更新一张 300 万行的本卡分片。W/G/M 占 5.376 GB，包含临时张量的独立更新峰值为 **5.420 GB**，官方对照为 14.650 GB。另一次单层 Engram 卸载训练把 W/M 的真实双向搬运也算进去，融合版整步张量峰值为 **5.423 GB**。[独立算子结果](validation/sinkhorn_dense_writeback_results.json) · [单表主机卸载训练](SINKHORN_OFFLOAD_VALUE.md)
+单表实验只更新一张 300 万行的本卡分片。W/G/M 占 5.376 GB，独立更新峰值（含临时张量）为官方核·不卸载 14.650 GB、双融合·不卸载 **5.420 GB**。另一次单层 Engram 卸载训练把 W/M 的真实双向搬运也算进去，双融合·卸载的整步张量峰值为 **5.423 GB**。[独立算子结果](validation/sinkhorn_dense_writeback_results.json) · [单表主机卸载训练](SINKHORN_OFFLOAD_VALUE.md)
 
-双表实验使用六层文本主干，层索引 1 和 4 各有一张 Engram 表（层号从 0 开始）。初始化时，训练脚本为每张表各分配一个 NPU 稠密梯度缓冲区。反向结束后先把两份稀疏梯度分别填入自己的缓冲区，再依次更新两层。更新第一张表期间，第二张的 G 已经在 HBM。轮到第二张时，第一张的 G 仍保留供下步复用。这是训练脚本选择的梯度生命周期。每张 W/M 只在更新自己的表时上卡。[梯度分配和填充](validation/validate_sinkhorn_ptb.py#L100) · [更新顺序](validation/compare_sinkhorn_tilelang_training.py#L124)
+双融合·卸载的双表实验使用六层文本主干，层索引 1 和 4 各有一张 Engram 表（层号从 0 开始）。初始化时，训练脚本为每张表各分配一个 NPU 稠密梯度缓冲区。反向结束后先把两份稀疏梯度分别填入自己的缓冲区，再依次更新两层。更新第一张表期间，第二张的 G 已经在 HBM。轮到第二张时，第一张的 G 仍保留供下步复用。这是训练脚本选择的梯度生命周期。每张 W/M 只在更新自己的表时上卡。[梯度分配和填充](validation/validate_sinkhorn_ptb.py#L100) · [更新顺序](validation/compare_sinkhorn_tilelang_training.py#L124)
 
 每卡每表补齐到 3,000,320 行后，两份 G 共 3.072 GB，当前层的 W/M 共 3.840 GB，按未舍入的字节数合计 **6.913 GB**，已经超过 6 GB。四卡 256 步补测在每层更新前重置张量分配峰值，在完成 W/M 回传、掩码同步和主机 BF16 副本刷新后读取。256 步内，层 1 的单卡张量峰值为 **7.152 GB**，层 4 为 **7.156 GB**，两张表串行更新窗口的峰值取二者较大值。最高点在第 146 步更新层 4 时，当时仍存活的主干张量也计入这个数。框架分配器在更新窗口内的保留峰值为 **7.451 GB**，包含供复用的缓存块。此次补测与此前 256 步的逐步 loss、测试集结果和末步全量状态摘要一致。[各步、各层的窗口峰值](validation/sinkhorn_ptb_update_peak.json)
 
@@ -59,7 +59,7 @@ $$
 
 `get_momentum_norm_kernel` 给每个向量核分配 16 行一个 tile，用双缓冲交错搬运与向量计算。每行 256 维分四段，每段 64 个元素。核内读取 G 和旧 M，沿用官方 `vmadd` 更新 M 的顺序，再用 `vaxpy` 生成 A。每段累加 A 的平方，按 `(0 + 2) + (1 + 3)` 的树顺序合并四段，做行内求和与开方。A 留在该核的向量计算过程中，核只把新 M 和每行一个范数 `length[i]` 写回 HBM。保留这个算术顺序也保留了各条指令的舍入点，便于对照阈值附近和 FP8 舍入附近的输入。[动量与行范数核](validation/sinkhorn_tilelang_recompute.py#L217)
 
-调用方在每卡对行范数求和，对这个 FP32 标量执行一次 AllReduce。阈值为 `tau × 全局范数和 / 全局行数`。和官方对照一样，用严格大于生成 `keep`，令 `row_scale[i]` 初始为 1 或 0。筛选依据是含历史动量的 A，所以当前 G 为零的行仍可能参与更新。PTB 调用按四卡等长物理分片计算分母。独立 HBM 接口可传真实 `global_rows` 并接收去 padding 的局部视图。[阈值、掩码与独立接口](validation/sinkhorn_tilelang_update.py#L65)
+调用方在每卡对行范数求和，对这个 FP32 标量执行一次 AllReduce。阈值为 `tau × 全局范数和 / 全局行数`。两套核都用严格大于生成 `keep`，令 `row_scale[i]` 初始为 1 或 0。筛选依据是含历史动量的 A，所以当前 G 为零的行仍可能参与更新。PTB 调用按四卡等长物理分片计算分母。独立 HBM 接口可传真实 `global_rows` 并接收去 padding 的局部视图。[阈值、掩码与独立接口](validation/sinkhorn_tilelang_update.py#L65)
 
 ## 中间五轮如何用重计算换掉大矩阵
 
@@ -119,21 +119,21 @@ $$
 ## 精度和边界
 
 - 当前独立入口要求同卡、连续的 `[local_valid_rows, 256]` 张量，W 为无块比例 E4M3FN，G 为 BF16，M 为 FP32。中间向量运算用 FP32。官方 SIMD 算术顺序、归约树与 FP8 限幅都影响最后写回的字节。主机查表的 BF16 副本由已经量化的 W 转换得到。[输入约束](validation/sinkhorn_tilelang_update.py#L137)
-- 全局某列的平方和为零时，融合路径将其列缩放置零，防止连续除以极小的 `eps` 后溢出。空分片提交零列平方和，仍参与集体通信。边界对拍的基线也开启零列保护，覆盖零列、空分片、尾块、阈值与 FP8 舍入。[边界对照脚本](validation/check_sinkhorn_writeback.py) · [边界原始结果](validation/sinkhorn_writeback_edge_results.json)
+- 全局某列的平方和为零时，仅融合写回和双融合·不卸载都将其列缩放置零，防止连续除以极小的 `eps` 后溢出。空分片提交零列平方和，仍参与集体通信。边界对照中的官方核·不卸载也开启零列保护，覆盖零列、空分片、尾块、阈值与 FP8 舍入。[边界对照脚本](validation/check_sinkhorn_writeback.py) · [边界原始结果](validation/sinkhorn_writeback_edge_results.json)
 - 四卡稠密更新对比了最终 FP8 W、FP32 M 与保留行掩码。256 步 PTB 主机卸载训练对比了逐步 loss、预测及末步全量状态摘要。验证范围是这里的精度组合和测试分片。[稠密更新对照](validation/sinkhorn_dense_writeback_results.json) · [PTB 对照](SINKHORN_PTB_VALIDATION.md)
 
 ## 设备 profiling
 
 ### 在 MindStudio 查看 PIPE
 
-2026-12-16 用四卡双表 PTB 的同一配置重跑官方对照和双融合，在第 18 步对 rank 0 启用 `Level1` 和 `PipeUtilization`。每卡每表 3,000,320 行 × 256 维。时间线可定位查表、主干计算、H2D、更新、HCCL 和 D2H。在 MindStudio Insight 导入对应的 `ascend_pytorch_profiler_0.db`，搜索 `Engram/layer_1` 或 `Engram/layer_4` 定位单表窗口，按下表核名查看 AIV 的 Vector、Scalar、MTE2、MTE3 指标。同目录的 `kernel_details.csv` 也有这些计数。旧采集目录 `engram-quality/ptb-profile-dec15` 使用 Level0，只记录任务时间线。
+2026-12-16 用四卡双表 PTB 的同一配置重跑官方核·卸载和双融合·卸载，在第 18 步对 rank 0 启用 `Level1` 和 `PipeUtilization`。每卡每表 3,000,320 行 × 256 维。时间线可定位查表、主干计算、H2D、更新、HCCL 和 D2H。在 MindStudio Insight 导入对应的 `ascend_pytorch_profiler_0.db`，搜索 `Engram/layer_1` 或 `Engram/layer_4` 定位单表窗口，按下表核名查看 AIV 的 Vector、Scalar、MTE2、MTE3 指标。同目录的 `kernel_details.csv` 也有这些计数。旧采集目录 `engram-quality/ptb-profile-dec15` 使用 Level0，只记录任务时间线。
 
 | 第 1 层设备核 | 调用耗时 | Vector | MTE2 | MTE3 |
 | --- | ---: | ---: | ---: | ---: |
-| 官方 `engram_sinkhorn_step_kernel_asc_kernel` | 6.396 ms | 79.0% | 99.9% | 0.8% |
-| 融合 `recompute_step_kernel_kernel` | 6.693 ms | 82.7% | 99.9% | 0.8% |
-| 官方 `engram_sinkhorn_finalize_kernel_asc_kernel` | 6.647 ms | 65.6% | 99.9% | 81.2% |
-| 融合 `writeback_kernel` | 2.749 ms | 97.9% | 82.9% | 33.8% |
+| 官方核·卸载：`engram_sinkhorn_step_kernel_asc_kernel` | 6.396 ms | 79.0% | 99.9% | 0.8% |
+| 双融合·卸载：`recompute_step_kernel_kernel` | 6.693 ms | 82.7% | 99.9% | 0.8% |
+| 官方核·卸载：`engram_sinkhorn_finalize_kernel_asc_kernel` | 6.647 ms | 65.6% | 99.9% | 81.2% |
+| 双融合·卸载：`writeback_kernel` | 2.749 ms | 97.9% | 82.9% | 33.8% |
 
 中间两种 step 各取同一训练步内五次调用的中位数。最后两行各取一次调用，官方 finalize 只生成 FP32 方向，随后还有单独的权重转换和写回任务。融合 writeback 一次完成了整段更新。各 PIPE 可重叠，表中百分比为各自的活跃时间占比。MTE2、MTE3 对应这些向量核从 HBM 读入和写回 HBM 的搬运流水，传输字节数需用另一个指标衡量。[两层全部 48 次 Sinkhorn 核调用的 PIPE 计数](validation/sinkhorn_ptb_pipe.csv)
 
@@ -149,9 +149,9 @@ $$
 
 ### 单表卸载实验
 
-此前已采集两层主干、单张满尺寸表的四卡卸载 trace。该实验中每卡每方向搬运 3.840 GB。设备事件按每步每阶段的最慢 rank 取 P50。[完整阶段结果](SINKHORN_OFFLOAD_VALUE.md#四卡卸载训练和-profiling-结果) · [基线设备时间线](validation/sinkhorn_offload_trace_baseline.csv) · [融合版设备时间线](validation/sinkhorn_offload_trace_fused_prepare_writeback.csv)
+此前已采集两层主干、单张满尺寸表的四卡卸载 trace。该实验中每卡每方向搬运 3.840 GB。设备事件按每步每阶段的最慢 rank 取 P50。[完整阶段结果](SINKHORN_OFFLOAD_VALUE.md#四卡卸载训练和-profiling-结果) · [官方核·卸载设备时间线](validation/sinkhorn_offload_trace_baseline.csv) · [双融合·卸载设备时间线](validation/sinkhorn_offload_trace_fused_prepare_writeback.csv)
 
-| 单张表的阶段 | 官方核组合 | 双融合 |
+| 单张表的阶段 | 官方核·卸载 | 双融合·卸载 |
 | --- | ---: | ---: |
 | 读入 W/M | 76.27 ms | 76.28 ms |
 | 动量和阈值 | 6.16 ms | 2.86 ms |
@@ -159,13 +159,13 @@ $$
 | 最终归一化与 FP8 写回 | 13.67 ms | 2.75 ms |
 | W/M 返回主机 | 76.23 ms | 76.22 ms |
 
-方向重算本身略慢。每次扫描行时要读每元素共 6 字节的 G 和 M，原路径读每元素 4 字节的 A，而且要多做一次方向合成。实测节省集中在前后两端，写回阶段贡献最大。大块主机搬运保持同样体量，两方向约 152.5 ms，占融合后单表窗口约 80%。
+方向重算本身略慢。每次扫描行时要读每元素共 6 字节的 G 和 M，原路径读每元素 4 字节的 A，而且要多做一次方向合成。实测节省集中在前后两端，写回阶段贡献最大。大块主机搬运保持同样体量，两方向约 152.5 ms，占双融合·卸载单表窗口约 80%。
 
 ### 四卡双表 PTB 实测
 
 在四张 Ascend 950DT 上用相同的六层 PTB 配置独立复跑。每卡每表 3,000,320 行 × 256 维，W/M 每个方向各 3.8404 GB。各路径先跑 12 步，随后在第 13–17 步按层采分段事件，每个样本按阶段取四卡最大值，再取五步 P50。H2D 到 D2H 用 NPU 事件，BF16 查表副本刷新用 CPU 计时，从阻塞的掩码回传完成后起算。各阶段最大值可能来自不同 rank。[四卡逐样本事件数据](validation/sinkhorn_ptb_profile_results.json)
 
-| 单表阶段的 P50，ms | 第 1 层官方 | 第 1 层融合 | 第 4 层官方 | 第 4 层融合 |
+| 单表阶段的 P50，ms | 层 1 官方核·卸载 | 层 1 双融合·卸载 | 层 4 官方核·卸载 | 层 4 双融合·卸载 |
 | --- | ---: | ---: | ---: | ---: |
 | W/M 上卡 | 76.29 | 76.42 | 76.29 | 76.29 |
 | 动量与筛行阈值 | 6.16 | 2.95 | 8.58 | 5.65 |
@@ -176,11 +176,11 @@ $$
 
 两张表的写回阶段各省约 **10.9 ms**，五轮归一化各增加约 **1.12 ms**。动量与筛行阶段每表再省约 3 ms。第 4 层准备区间还包含各 rank 到达阈值 AllReduce 的等待，拆到单核时应查看时间线中各自的动量核。双向 W/M 搬运每表仍约 152.5 ms。
 
-另取第 18 步用 Ascend Profiler 采集 rank 0 的完整训练步。每张表的更新窗口从首个大块 DMA 开始，到最后一个大块 DMA 结束。两组每表都出现 30 个超过 1 ms 的 DMA 任务和 6 次 HCCL AllReduce，归约载荷为 1 个 FP32 标量加 5 个各含 256 个 FP32 的向量。两个表的设备窗口分别由 **204.64 → 191.71 ms** 和 **206.86 → 194.57 ms**。基线第 1 层写回可见约 6.66 ms 的 finalize，后接权重转换、AXPY、clamp 和 FP8 转换。融合版对应一个约 2.76 ms 的 writeback 核。[官方设备时间线](validation/sinkhorn_ptb_trace_baseline.csv) · [融合设备时间线](validation/sinkhorn_ptb_trace_fused_prepare_writeback.csv)
+另取第 18 步用 Ascend Profiler 采集 rank 0 的完整训练步。每张表的更新窗口从首个大块 DMA 开始，到最后一个大块 DMA 结束。两组每表都出现 30 个超过 1 ms 的 DMA 任务和 6 次 HCCL AllReduce，归约载荷为 1 个 FP32 标量加 5 个各含 256 个 FP32 的向量。两个表的设备窗口分别由 **204.64 → 191.71 ms** 和 **206.86 → 194.57 ms**。官方核·卸载的第 1 层写回可见约 6.66 ms 的 finalize，后接权重转换、AXPY、clamp 和 FP8 转换。双融合·卸载对应一个约 2.76 ms 的 writeback 核。[官方核·卸载设备时间线](validation/sinkhorn_ptb_trace_baseline.csv) · [双融合·卸载设备时间线](validation/sinkhorn_ptb_trace_fused_prepare_writeback.csv)
 
 这次时间线捕获用于归因。先前 256 步的整步吞吐和显存峰值来自关闭 profiler 的训练运行，包含完整主干、两张表的更新和搬运。约 9.23 GB 的显存差来自分配器峰值，这次设备时间线记录了核与 DMA 的执行时间。[256 步训练与计时口径](SINKHORN_PTB_VALIDATION.md#计时与数值口径)
 
-在这个四卡训练入口中，官方核的执行时间可以从同一条 rank 0 时间线单独读出。第 1 层的 momentum、五次 step 合计、五次 step_reduce 合计、finalize 分别为 3.141、32.014、0.008、6.662 ms。第 4 层分别为 3.098、32.005、0.009、6.631 ms。这些数值只累计对应设备核的任务时长。筛行、HCCL、FP8 写回和主机搬运均由训练脚本调度，分别出现在 trace 的其他任务里。[四卡基线设备任务](validation/sinkhorn_ptb_trace_baseline.csv)
+在这个四卡训练入口中，官方核的执行时间可以从同一条 rank 0 时间线单独读出。第 1 层的 momentum、五次 step 合计、五次 step_reduce 合计、finalize 分别为 3.141、32.014、0.008、6.662 ms。第 4 层分别为 3.098、32.005、0.009、6.631 ms。这些数值只累计对应设备核的任务时长。筛行、HCCL、FP8 写回和主机搬运均由训练脚本调度，分别出现在 trace 的其他任务里。[四卡官方核·卸载设备任务](validation/sinkhorn_ptb_trace_baseline.csv)
 
 ### DeepSeek 官方仓库原样运行
 

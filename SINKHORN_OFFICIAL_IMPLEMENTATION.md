@@ -112,11 +112,13 @@ $c_j$ 是累积缩放，当前的 $V_{ij}$ 已经含旧 $c_j$，所以新分母�
 
 ## 4. 官方版本做到哪里，我们的卸载解决什么
 
+在后续[四种方案](README.md#四种方案)中，官方核·不卸载和官方核·卸载都使用这里的四类设备核。卸载由本项目调用端完成。下表所述同事版 FP8 全 DDR 则将梯度也存放在主机，属于更早的独立实现。
+
 | 工程问题 | 从公开材料可以确认的结论 |
 | --- | --- |
 | 官方核怎样搬数据？ | 昇腾 `step` 从设备张量分行读入核内 UB，在片上累加后写回设备张量。这里的 `T.copy` 执行设备内搬运。四个入口没有主机 DDR 权重、主机动量、跨总线传输或更新后写回主机的接口。论文另有推理时从主机预取的路径，以及 RL rollout 将表驻留 GPU 的配置，两者各有使用场景。[昇腾实现](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L106) · [Flash 模块设计](https://arxiv.org/html/2609.19969v1#S2.SS4.SSS2) · [训练与 rollout](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS3) |
 | 官方支持什么规格、多少张卡？ | 当前昇腾行核的行数是动态维度，行宽须是 128 的倍数，256 和 768 满足这个对齐条件，168 不能直接传入。官方行迭代单测列出的最大行数为 100,001，这是测试取值。接口查询的向量核个数只描述单芯片内部并行。所查官方发布未给出 Engram 优化器的最大分片卡数、最大可训练表或 10T 端到端验收结果。[行核约束](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) · [测试形状](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py#L98) |
-| 我们已有的实现和证据是什么？ | 当前 FSDPTurbo 专用路径将 W/G/M 放在页锁定主机 DDR，CPU 与 NPU 分担方向计算，NPU 做列统计，组内归约后将新权重和动量写回 DDR。工作区仍在 HBM 保存本地分片的 FP32 方向等缓冲。它当前要求 256 维、β = 0.9、每个工作区的本地最大行数 × 256 小于 2³¹，扩大表时须结合分片规划。仓内已有双卡、两层、32 步与官方 PyTorch 核心函数拼成的整表参考对照；这是局部数值正确性的证据。[工作区约束](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L56) · [已有逐步精度验证](SINKHORN_OFFICIAL_VALIDATION.md) |
+| 我们已有的实现和证据是什么？ | 同事版 FP8 全 DDR 将 W/G/M 放在页锁定主机 DDR，CPU 与 NPU 分担方向计算，NPU 做列统计，组内归约后将新权重和动量写回 DDR。工作区仍在 HBM 保存本地分片的 FP32 方向等缓冲。它当前要求 256 维、β = 0.9、每个工作区的本地最大行数 × 256 小于 2³¹，扩大表时须结合分片规划。仓内已有双卡、两层、32 步与官方 PyTorch 核心函数拼成的整表参考对照；这是局部数值正确性的证据。[工作区约束](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L56) · [已有逐步精度验证](SINKHORN_OFFICIAL_VALIDATION.md) |
 
 因此，对是否继续做算子开发，首先需要确定目标模型每层表的行数、行宽和分片组。官方核已经覆盖卡内行归一化与列统计，可以作为计算基线。本项目要回答的是，在目标分片布局下，主机卸载能否以可接受的 DDR、HBM 和单步耗时完成跨卡更新。这个结论仍需覆盖目标分片与通信拓扑的测量。
 

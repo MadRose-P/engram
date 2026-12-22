@@ -2,11 +2,26 @@
 
 [按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
 
-**本轮记录**　[FP8 权重实际改变时，双融合还与官方核组合一致吗？](SINKHORN_LIVE_UPDATES.md) 四卡连续 32 步的 64 次表更新中，权重、动量和掩码的差异均为零。报告包含诊断系数的选择依据、逐步数据和复现命令。
+**本轮答疑**　[过筛行为什么多于命中行](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多) · [覆盖率和计时表怎么读](SINKHORN_ACTIVITY.md#覆盖率和计时表怎么读) · [四种方案的显存](SINKHORN_ACTIVITY.md#设备更新和含卸载更新各占多少显存) · [FP8 舍入影响哪项验收](SINKHORN_PRECISION.md#如何向专家确认验收范围)
 
 本项目研究在昇腾 NPU 上训练 DeepSeek-V4.1-Flash 时，如何把 Engram 记忆表和优化器状态放在主机内存里。我们关心这样能省下多少设备显存，以及取数、传输梯度和更新权重分别需要多少时间。
 
-已在四张 Ascend 950DT 上完成 [双表 PTB 主机卸载训练对照](SINKHORN_PTB_VALIDATION.md)。相同输入下，双融合版与官方核组合的 256 步 loss 一致，单卡整步张量峰值从 16.38 GB 降到 7.16 GB。这套配置实际发生 FP8 数值变化的表行很少。最新的 [激活率实验、公式对照和 MindStudio 数据](SINKHORN_ACTIVITY.md) 解释了原因，并测量了 80% 和 90% 覆盖率下的开销。
+四张 Ascend 950DT 的[双表 PTB 训练](SINKHORN_PTB_VALIDATION.md)中，从官方核·卸载换成双融合·卸载，256 步 loss 一致，单卡整步张量峰值从 16.38 GB 降到 7.16 GB。默认配方下 FP8 权重很少改变。另一次[放大更新量的写回对照](SINKHORN_LIVE_UPDATES.md)中，连续 32 步、64 次表更新的权重字节、动量数值和掩码差异均为零。
+
+## 四种方案
+
+名字前半段说明**用哪套核计算**，后半段说明**两步之间把权重 W 和动量 M 存在哪里**。四种方案都在 NPU 上执行同一个 SinkhornMomentum 算法。对照实验的更新输入为 FP8 W、FP32 M 和设备上的 BF16 梯度 G；早期另测的梯度格式在各表单列。
+
+| 统一名称 | 设备更新 | W/M 跨步位置 | 原始数据中的放置 / 模式 |
+|---|---|---|---|
+| **官方核·不卸载** | DeepSeek 四类核，调用端写回 FP8 | NPU 显存（HBM） | `hbm` / `baseline` |
+| **官方核·卸载** | 同上 | 主机内存（DDR），每步整片往返 | `ddr` / `baseline` |
+| **双融合·不卸载** | 本项目融合准备和写回 | NPU 显存（HBM） | `hbm` / `fused_prepare_writeback` |
+| **双融合·卸载** | 同上 | 主机内存（DDR），每步整片往返 | `ddr` / `fused_prepare_writeback` |
+
+**“官方核”只说明四类设备核的来源。** [DeepSeek 接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py#L141)提供动量、行归一化与列统计、卡内列归约、最终方向。[本项目调用端](validation/benchmark_sinkhorn_tilelang.py#L31)补齐全表筛行、跨卡归约、学习率和 FP8 写回。两种卸载方案共用[项目的主机搬运流程](validation/benchmark_sinkhorn_offload_training.py#L26)。因此“官方核·卸载”是本项目搭建的对照，不能称作 DeepSeek 的官方卸载训练实现。
+
+**“双融合”指两个位置。** 第一处合并动量更新和初始行范数，第二处合并最终行归一化和 FP8 写回。中间五轮按需重建方向，复用官方卡内列归约核。[仅融合写回等中间版本](SINKHORN_OFFICIAL_VALIDATION.md#四卡满尺寸稠密更新)、官方 PyTorch 参考、同事版 FP8 全 DDR 和 ActiveRowAdam 各自单列。阅读原始数据时，单看 `baseline` 或 `fused_prepare_writeback` 不能判断是否卸载；还要看放置方式或实验入口。
 
 ## 阅读顺序
 

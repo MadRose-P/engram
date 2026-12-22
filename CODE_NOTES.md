@@ -24,6 +24,8 @@
 
 论文中的 V4.1-Flash 采用 FP8 表和带 Sinkhorn 平衡的动量更新。此分支的四卡示例采用 BF16 表，Engram 使用只更新命中行的 Adam，主干配置为 AdamW。因而此次对比回答的是同一套 ActiveRowAdam 更新如何在昇腾上做得更快。[V4.1-Flash 报告，第 2.5 节](https://arxiv.org/html/2609.19969v1#S2.SS5) · [四卡示例](https://gitcode.com/wangqin01/FSDPTurbo/blob/082a22177e04d77dec789e2552137585151e2da0/examples/deepseek_v41/config_4p_A5.yaml)
 
+这里的“只更新命中行”是 ActiveRowAdam 的规则。[四种 SinkhornMomentum 方案](README.md#四种方案)都按含历史动量的方向在全表筛行，所以[本步未命中也可能过筛](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多)。
+
 ## 带教分支改了什么
 
 - **按活跃比例切换更新路径**（`1f2d2e0`）。活跃比例等于本步去重后的命中行数除以本地分片行数。低于阈值就由 CPU 取出这些行更新。达到阈值则以分片内的连续块为单位，把权重及两个矩送入加速器，在行掩码下计算并写回 CPU。掩码确保未命中行的权重和动量都保留原值。阈值默认 0.5，`null` 强制稀疏，`0.0` 强制稠密。[ActiveRowAdam](https://gitcode.com/wangqin01/FSDPTurbo/blob/082a22177e04d77dec789e2552137585151e2da0/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py)
