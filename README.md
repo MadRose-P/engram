@@ -2,6 +2,8 @@
 
 [按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
 
+**MindStudio 单表对照**　[先看收益图](validation/profiling/focus-20261222/overview.png) · [核心时间线和 Memory](validation/profiling/focus-20261222/mindstudio-core.zip) · [如何定位写回和显存峰值](SINKHORN_FOCUS.md)
+
 **本轮答疑**　[过筛行为什么多于命中行](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多) · [覆盖率和计时表怎么读](SINKHORN_ACTIVITY.md#覆盖率和计时表怎么读) · [四种方案的显存](SINKHORN_ACTIVITY.md#设备更新和含卸载更新各占多少显存) · [FP8 舍入影响哪项验收](SINKHORN_PRECISION.md#如何向专家确认验收范围)
 
 本项目研究在昇腾 NPU 上训练 DeepSeek-V4.1-Flash 时，如何把 Engram 记忆表和优化器状态放在主机内存里。我们关心这样能省下多少设备显存，以及取数、传输梯度和更新权重分别需要多少时间。

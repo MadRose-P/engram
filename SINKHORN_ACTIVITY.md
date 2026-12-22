@@ -190,6 +190,8 @@ E4M3FN 在零附近的最小正间距为 $2^{-9}$，最近舍入至少需要跨�
 
 ## 在 MindStudio 中看流水
 
+**只看换核收益，先用 [12 月 22 日双卡单表对照](SINKHORN_FOCUS.md)。** [核心包](validation/profiling/focus-20261222/mindstudio-core.zip)只含一次设备更新，搜索 `Engram/03_writeback`，在 Memory 查看 PTA Allocated。下列旧四卡包保留整步上下文和单核内部流水。
+
 1. 看整步时，解压[四卡训练包](validation/profiling/mindstudio-ptb-pipe-20261218.zip)，将官方核·卸载（`baseline`）和双融合·卸载（`fused_prepare_writeback`）各自目录下的 `*_ascend_pt/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_0.db` 分别导入 MindStudio Insight。搜索 `Engram/layer_1` 或 `Engram/layer_4`。展开 `stage_W_M_H2D`、`SinkhornMomentum`、`commit_W_M_D2H` 和 `refresh_BF16_lookup`，对齐同一层查看。CPU 刷新标签还包含等待掩码回传的时间。
 2. 看核内部时，解压[单核包](validation/profiling/mindstudio-kernels-pipe-20261218.zip)，先导入 `01-detail/writeback_kernel/visualize_data.bin`，再打开 `01-detail/recompute_step_kernel_kernel/visualize_data.bin`。展开 `core0.veccore0`，放大查看 SCALAR、VECTOR、MTE2、MTE3。每个核目录保留原始 BIN、`trace.json`、`OpBasicInfo.csv` 和日志。七个核都检查到了四条流水的正时长事件。
 3. `01-detail` 使用 8 个向量核的配置，常规输入为 512 行，重算核为 256 行，官方 finalize 为 64 行，列归约输入为 8 × 256，日志未报告丢数或超出插桩上限。`02-long` 使用 32,768 行和 64 个向量核的配置，列归约输入为 64 × 256。长记录有子块超限、部分通道丢数的提示，只用于观察已采到的重叠片段。见压缩包内 `index.csv`。大小输入的单核时长不可相互比较。
