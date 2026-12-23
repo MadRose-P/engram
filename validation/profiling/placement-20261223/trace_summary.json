@@ -1,0 +1,132 @@
+{
+  "official_hbm": {
+    "tasks": 40,
+    "pipe_calls": 12,
+    "allreduce_counts": [
+      1,
+      256,
+      256,
+      256,
+      256,
+      256
+    ],
+    "markers": [
+      [
+        "Engram/SinkhornMomentum",
+        1797990991102099140,
+        1797990991108790370
+      ]
+    ],
+    "memory_events": 148,
+    "op_memory": 50,
+    "peak": 20220384256,
+    "reserved_peak": 20493369344,
+    "stream_ids": [
+      61
+    ],
+    "dma_tasks": 0,
+    "large_fp32_allocations": 3,
+    "windows": {
+      "compute": {
+        "start_task": 283660,
+        "end_task": 283747,
+        "duration_ms": 51.886396
+      }
+    }
+  },
+  "fused_hbm": {
+    "tasks": 48,
+    "pipe_calls": 12,
+    "allreduce_counts": [
+      1,
+      256,
+      256,
+      256,
+      256,
+      256
+    ],
+    "markers": [
+      [
+        "Engram/SinkhornMomentum",
+        1797991072481243730,
+        1797991072486909680
+      ]
+    ],
+    "memory_events": 166,
+    "op_memory": 56,
+    "peak": 10993817600,
+    "reserved_peak": 11345592320,
+    "stream_ids": [
+      61
+    ],
+    "dma_tasks": 0,
+    "large_fp32_allocations": 0,
+    "windows": {
+      "compute": {
+        "start_task": 568861,
+        "end_task": 568956,
+        "duration_ms": 39.048257
+      }
+    }
+  },
+  "fused_ddr": {
+    "tasks": 48,
+    "pipe_calls": 12,
+    "allreduce_counts": [
+      1,
+      256,
+      256,
+      256,
+      256,
+      256
+    ],
+    "markers": [
+      [
+        "Engram/stage_W_M_H2D",
+        1797991159849559790,
+        1797991159849769200
+      ],
+      [
+        "Engram/SinkhornMomentum",
+        1797991159849802140,
+        1797991159855415310
+      ],
+      [
+        "Engram/commit_W_M_D2H",
+        1797991159855438770,
+        1797991159855532310
+      ],
+      [
+        "Engram/refresh_BF16_lookup",
+        1797991159855563570,
+        1797991160071478130
+      ]
+    ],
+    "memory_events": 172,
+    "op_memory": 58,
+    "peak": 7149691904,
+    "reserved_peak": 7434403840,
+    "stream_ids": [
+      61
+    ],
+    "dma_tasks": 30,
+    "large_fp32_allocations": 1,
+    "windows": {
+      "h2d": {
+        "start_task": 855168,
+        "end_task": 855182,
+        "duration_ms": 79.519473
+      },
+      "compute": {
+        "start_task": 855183,
+        "end_task": 855278,
+        "duration_ms": 39.162878
+      },
+      "d2h": {
+        "start_task": 855279,
+        "end_task": 855293,
+        "duration_ms": 83.609032
+      }
+    }
+  }
+}
