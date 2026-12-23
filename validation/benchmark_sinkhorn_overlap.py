@@ -1,5 +1,10 @@
-"""Six-layer PTB: serial DDR vs one-slot transfer overlap, including pipeline drain."""
+"""Six-layer PTB: serial DDR vs one-slot transfer overlap, including pipeline drain.
+
+Early update modes require a single backward with no accumulated gradients,
+global clipping, loss scaling, step skipping or tied tables.
+"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import json
@@ -30,6 +35,9 @@ from validate_sinkhorn_ptb import batches, corpus, digest
 
 MODE = "fused_prepare_writeback"
 CASES = ("serial", "within_step", "across_steps", "hbm")
+SIDE_STREAM = ("side_stream", "side_background")
+EARLY = ("backward", "background", *SIDE_STREAM)
+BACKGROUND = ("post_grad", "background", "side_background")
 
 
 def stamp(stream):
@@ -39,24 +47,64 @@ def stamp(stream):
 class Pipeline:
     """Reuse each region of the same W/M slot only after its outgoing DMA."""
 
-    def __init__(self, states, chunk_rows, defer):
-        self.first, self.last = states
-        self.compute = torch.npu.current_stream()
+    def __init__(self, states, chunk_rows, case, group):
+        self.early = case in EARLY
+        self.first, self.last = reversed(states) if self.early else states
+        self.training = torch.npu.current_stream()
+        self.compute = torch.npu.Stream() if case in SIDE_STREAM else self.training
+        self.group = group if case in SIDE_STREAM else None
         self.upload, self.download = torch.npu.Stream(), torch.npu.Stream()
         self.chunk_rows = chunk_rows
-        self.defer = defer
+        self.defer = case != "within_step"
+        self.split = self.early or case in ("weights_first", "post_grad")
         self.pending = None
+        self.returning = None
+        self.worker = None
         self.slot = [torch.empty_like(t, device=self.first.gradient.device)
                      for t in (self.first.weight, self.first.momentum)]
         self.masks = [torch.empty(len(s.weight), dtype=torch.bool, pin_memory=True) for s in states]
         if self.first.weight.shape != self.last.weight.shape:
             raise ValueError("Expected equal-sized table shards")
-        self.hook = self.last.table.register_forward_pre_hook(self.before_lookup)
+        self.hooks = [self.last.table.register_forward_pre_hook(self.before_lookup)]
+        if case in BACKGROUND:
+            self.worker = ThreadPoolExecutor(max_workers=1, initializer=torch.npu.set_device,
+                                             initargs=(self.first.gradient.device,))
+            self.refreshes = {}
+            self.hooks.append(self.first.table.register_forward_pre_hook(self.before_lookup))
+        if self.early:
+            # Pinned TorchHostFetch supplies a per-table leaf only after owner reduction.
+            for state in states:
+                self.hooks.append(state.table._grad_keepalive.register_post_accumulate_grad_hook(
+                    lambda _, state=state: self.on_gradient(state)))
 
     def before_lookup(self, module, inputs):
-        self.drain()
+        if self.worker:
+            self.join_refresh(module)
+        else:
+            self.refresh_last()
 
-    def drain(self):
+    def schedule_refresh(self, index, state, ready):
+        if state.table in self.refreshes:
+            raise RuntimeError("Unconsumed lookup refresh")
+
+        def refresh():
+            ready.synchronize()
+            start = time.perf_counter_ns()
+            rows = refresh_lookup(state.weight, self.masks[index], state.table.weight.data)
+            return (time.perf_counter_ns() - start) / 1e6, rows
+
+        self.refreshes[state.table] = self.worker.submit(refresh), self.record
+
+    def join_refresh(self, table):
+        if table in self.refreshes:
+            task, record = self.refreshes.pop(table)
+            start = time.perf_counter_ns()
+            elapsed, rows = task.result()
+            record[f"layer{table.layer_id}_join_ms"] = (time.perf_counter_ns() - start) / 1e6
+            record[f"layer{table.layer_id}_refresh_ms"] = elapsed
+            record[f"layer{table.layer_id}_rows"] = rows
+
+    def refresh_last(self):
         if self.pending is None:
             return
         done, record = self.pending
@@ -64,12 +112,38 @@ class Pipeline:
         done.synchronize()
         record["tail_wait_ms"] = (time.perf_counter_ns() - start) / 1e6
         refresh_lookup(self.last.weight, self.masks[1], self.last.table.weight.data)
-        record["tail_d2h_ms"] = self.out_start.elapsed_time(done)
         self.pending = None
 
-    def prefetch(self):
-        if self.pending is not None:
+    def finish_return(self):
+        if self.returning is None:
+            return
+        start = time.perf_counter_ns()
+        self.out_end.synchronize()
+        if self.split:
+            self.returning["momentum_wait_ms"] = (time.perf_counter_ns() - start) / 1e6
+            self.returning["tail_weight_ms"] = self.out_start.elapsed_time(self.weight_ready)
+        self.returning["tail_d2h_ms"] = self.out_start.elapsed_time(self.out_end)
+        self.returning = None
+
+    def drain(self):
+        if self.worker:
+            self.join_refresh(self.first.table)
+            self.join_refresh(self.last.table)
+        self.refresh_last()
+        self.finish_return()
+
+    def close(self):
+        for hook in self.hooks:
+            hook.remove()
+        if self.worker:
+            self.worker.shutdown()
+
+    def prefetch(self, step, record):
+        if self.pending is not None or (self.worker and self.refreshes):
             raise RuntimeError("Previous table still owns the slot")
+        self.finish_return()
+        self.step, self.record = step, record
+        self.issued = []
         with torch.npu.stream(self.upload):
             self.start = stamp(self.upload)
             for dst, src in zip(self.slot, (self.first.weight, self.first.momentum), strict=True):
@@ -84,7 +158,10 @@ class Pipeline:
         self.compute.wait_event(self.ready)
         if state is self.first:
             self.after_wait = stamp(self.compute)
-        return update_chunked(w.view(torch.float8_e4m3fn), m, state.gradient, 131072, MODE, weight_step=step)
+        elif self.early:
+            self.after_second = stamp(self.compute)
+        return update_chunked(w.view(torch.float8_e4m3fn), m, state.gradient, 131072, MODE,
+                              weight_step=step, group=self.group)
 
     def exchange(self, mask):
         self.download.wait_stream(self.compute)
@@ -105,24 +182,61 @@ class Pipeline:
                     device[block].copy_(incoming[block], non_blocking=True)
                     self.ready = stamp(self.upload)
                 self.parts.append((read, free, write, self.ready))
+            if self.worker and outgoing is self.first.weight:
+                self.schedule_refresh(0, self.first, free)
 
-    def submit(self, step, record):
-        mask1 = self.update(self.first, step)
-        self.exchange(mask1)
-        mask4 = self.update(self.last, step)
+    def return_last(self, mask):
         self.download.wait_stream(self.compute)
         with torch.npu.stream(self.download):
             self.out_start = stamp(self.download)
-            self.masks[1].copy_(mask4, non_blocking=True)
-            for src, dst in zip(self.slot, (self.last.weight, self.last.momentum), strict=True):
-                dst.copy_(src, non_blocking=True)
+            self.masks[1].copy_(mask, non_blocking=True)
+            self.last.weight.copy_(self.slot[0], non_blocking=True)
+            self.weight_ready = stamp(self.download) if self.split else None
+            self.last.momentum.copy_(self.slot[1], non_blocking=True)
             self.out_end = stamp(self.download)
-        self.pending = self.out_end, record
-        self.parts[-1][1].synchronize()
-        refresh_lookup(self.first.weight, self.masks[0], self.first.table.weight.data)
+        if self.worker:
+            self.schedule_refresh(1, self.last, self.weight_ready)
+        else:
+            self.pending = (self.weight_ready if self.split else self.out_end), self.record
+        self.returning = self.record
+
+    @torch.no_grad()
+    def on_gradient(self, state):
+        if len(self.issued) >= 2 or state is not (self.first, self.last)[len(self.issued)]:
+            raise RuntimeError("Expected exactly one owner gradient per table, layer 4 then layer 1")
+        state.collect_gradient()
+        if self.compute != self.training:
+            self.compute.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(self.compute):
+            if self.issued:
+                self.before_second = stamp(self.compute)
+            mask = self.update(state, self.step)
+            self.issued.append(mask)
+            if state is self.first:
+                self.exchange(mask)
+            else:
+                self.return_last(mask)
+
+    def submit(self):
+        if self.early:
+            if len(self.issued) != 2:
+                raise RuntimeError("Missing backward hook")
+            masks = self.issued[::-1]
+        else:
+            first = self.update(self.first, self.step)
+            self.exchange(first)
+            last = self.update(self.last, self.step)
+            self.return_last(last)
+            masks = [first, last]
+        if not self.worker:
+            self.parts[-1][1].synchronize()
+            refresh_lookup(self.first.weight, self.masks[0], self.first.table.weight.data)
+        if self.early:
+            self.after_second.synchronize()
+            self.record["second_wait_ms"] = self.before_second.elapsed_time(self.after_second)
         if not self.defer:
             self.drain()
-        return mask1, mask4
+        return masks
 
     def timings(self, record):
         record["head_h2d_ms"] = self.start.elapsed_time(self.upload_end)
@@ -133,8 +247,16 @@ class Pipeline:
         record["swap_overlap_ms"] = record["swap_d2h_ms"] + record["swap_h2d_ms"] - record["swap_span_ms"]
 
 
-def run_case(args, case, train, model, states, opt):
-    pipe = Pipeline(states, args.chunk_rows, case == "across_steps") if case in ("within_step", "across_steps") else None
+def run_case(args, case, train, model, states, opt, group):
+    pipe = None if case in ("serial", "hbm") else Pipeline(states, args.chunk_rows, case, group)
+    try:
+        return measure(args, case, train, model, states, opt, pipe)
+    finally:
+        if pipe:
+            pipe.close()
+
+
+def measure(args, case, train, model, states, opt, pipe):
     compute = torch.npu.current_stream()
     records = []
     losses = []
@@ -153,10 +275,11 @@ def run_case(args, case, train, model, states, opt):
         opt.zero_grad(set_to_none=True)
         loss = model(input_ids=ids, labels=ids).loss
         if pipe:
-            pipe.prefetch()
+            pipe.prefetch(args.weight_step, record)
         loss.backward()
-        for state in states:
-            state.collect_gradient()
+        if not pipe or not pipe.early:
+            for state in states:
+                state.collect_gradient()
         for p in model.parameters():
             if p.grad is not None:
                 dist.all_reduce(p.grad)
@@ -165,7 +288,7 @@ def run_case(args, case, train, model, states, opt):
         gradients = time.perf_counter_ns()
         with torch.no_grad():
             if pipe:
-                masks = pipe.submit(args.weight_step, record)
+                masks = pipe.submit()
             elif case == "hbm":
                 masks = [update_shard(s, MODE, weight_step=args.weight_step) for s in states]
             else:
@@ -191,8 +314,6 @@ def run_case(args, case, train, model, states, opt):
         del loss
     elapsed = (stop - window_start) / 1e6
     allocated, reserved = torch.npu.max_memory_allocated(), torch.npu.max_memory_reserved()
-    if pipe:
-        pipe.hook.remove()
     values = torch.stack(losses).float()
     dist.all_reduce(values)
     losses = values.div_(dist.get_world_size()).tolist()
@@ -238,13 +359,13 @@ def main():
     p.add_argument("--warmup", type=int, default=6)
     p.add_argument("--chunk-rows", type=int, default=131072)
     p.add_argument("--live", action="store_true", help="Amplify updates for a separate numerical control")
-    p.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    p.add_argument("--cases", nargs="+", choices=(*CASES, "weights_first", "post_grad", *EARLY), default=CASES)
     p.set_defaults(seed=1541, rows=3_000_000, length=128, batch=4, row_counts=False)
     args = p.parse_args()
     if not 0 < args.warmup < args.steps or args.chunk_rows <= 0 or args.output.exists():
         p.error("Use a fresh output, positive chunk size, warmup and measured steps")
-    if "serial" not in args.cases:
-        p.error("Include the serial control")
+    if "serial" not in args.cases or len(set(args.cases)) != len(args.cases):
+        p.error("Include the serial control and use each case once")
     args.weight_step = .00045 if args.live else WEIGHT_STEP
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     torch.npu.set_device(device)
@@ -252,6 +373,7 @@ def main():
     dist.init_process_group("hccl", device_id=device)
     try:
         mesh = dist.device_mesh.DeviceMesh.from_group(dist.group.WORLD, "npu")
+        group = dist.new_group(backend="hccl") if any(c in SIDE_STREAM for c in args.cases) else None
         vocab, splits = corpus(args.ptb)
         train = batches(splits["train"], args.batch, args.length, device, args.steps)
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -269,7 +391,7 @@ def main():
             storage = "fused_hbm" if case == "hbm" else "fused_ddr"
             model, states, opt = build_case(args, vocab, device, mesh, storage)
             report["local_rows"] = len(states[0].weight)
-            run = run_case(args, case, train, model, states, opt)
+            run = run_case(args, case, train, model, states, opt, group)
             del model, states, opt
             report["runs"].append(run)
             run["summary"] = summarize(run, args.warmup)

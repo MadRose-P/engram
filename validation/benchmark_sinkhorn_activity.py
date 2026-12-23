@@ -132,6 +132,7 @@ def refresh_lookup(host_w, mask, lookup):
     selected = mask.nonzero().flatten()
     rows = host_w.index_select(0, selected).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
     lookup.index_copy_(0, selected, rows)
+    return selected.numel()
 
 
 def run_case(args, device, initial, order, hit, history, case_id):
