@@ -2,6 +2,8 @@
 
 [按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
 
+**12 月 23 日搬运流水实验**　[六层双表能隐藏多少 H2D 和 D2H](SINKHORN_OVERLAP.md) · [四卡计时](validation/overlap4.json) · [双卡写回核验](validation/overlap_live2.json)。连续训练且计入末步排空后，跨步流水比串行卸载每步少 195.61 ms，收回约一半的卸载时间差。
+
 **12 月 23 日评审定稿**　[SinkhornMomentum RFC](RFC_SINKHORN_MOMENTUM.md) · [1/2/4 卡与双表实测](SINKHORN_RFC_HANDOFF.md) · [FP8 写回判定](RFC_SINKHORN_MOMENTUM.md#41-实验结果与精度判定) · [显存、时间和归约等待图](validation/rfc-20261223/review.png)
 
 **12 月 23 日三组对照**　[以官方核·不卸载为基线，看双融合和卸载各省多少显存、花多少时间](SINKHORN_PLACEMENT.md) · [一页图](validation/profiling/placement-20261223/comparison.png) · [三份 MindStudio 库](validation/profiling/placement-20261223/mindstudio-placement.zip)
