@@ -2,6 +2,8 @@
 
 [按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
 
+**12 月 23 日组内预审**　[SinkhornMomentum RFC 草稿](RFC_SINKHORN_MOMENTUM.md) · [卡数变化对各阶段的影响](RFC_SINKHORN_MOMENTUM.md#35-卡数如何影响每个环节) · [换机交接与实验命令](SINKHORN_RFC_HANDOFF.md)
+
 **12 月 23 日三组对照**　[以官方核·不卸载为基线，看双融合和卸载各省多少显存、花多少时间](SINKHORN_PLACEMENT.md) · [一页图](validation/profiling/placement-20261223/comparison.png) · [三份 MindStudio 库](validation/profiling/placement-20261223/mindstudio-placement.zip)
 
 **MindStudio 单表对照**　[跟着 Stream 61 逐块看](SINKHORN_TIMELINE_GUIDE.md) · [收益图](validation/profiling/focus-20261222/overview.png) · [核心时间线和 Memory](validation/profiling/focus-20261222/mindstudio-core.zip) · [实验与显存峰值](SINKHORN_FOCUS.md)
