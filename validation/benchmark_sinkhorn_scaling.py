@@ -190,15 +190,17 @@ def main():
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
-    dist.init_process_group("hccl", device_id=device)
+    # A Gloo subgroup inherits a bound NPU device from an HCCL world in torch 2.10.
+    # Keep WORLD on CPU and explicitly bind only the measured HCCL subgroups.
+    dist.init_process_group("gloo")
     try:
         if dist.get_world_size() != 4:
             raise ValueError("Launch with four local ranks")
         rank = dist.get_rank()
         sizes = (2, 4) if args.skip_single else (1, 2, 4)
         # Idle ranks wait on the host, not in an overlapping WORLD HCCL collective.
-        control = dist.new_group(backend="gloo")
-        groups = {p: dist.new_group(list(range(p))) for p in sizes}
+        control = dist.group.WORLD
+        groups = {p: dist.new_group(list(range(p)), backend="hccl", device_id=device) for p in sizes}
         report = dict(cards=visible_devices(), device=torch.npu.get_device_name(), recipe=RECIPE,
                       torch=str(torch.__version__), torch_npu=torch_npu.__version__, tilelang=tilelang.__version__,
                       width=WIDTH, warmup=args.warmup, repeats=args.repeats, reverse=args.reverse,

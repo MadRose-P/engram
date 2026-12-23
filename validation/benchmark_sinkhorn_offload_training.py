@@ -20,14 +20,14 @@ import torch.distributed as dist
 import torch_npu
 from benchmark_sinkhorn_tilelang import update
 from compare_sinkhorn_tilelang_training import batch, build_trajectory, compare, evaluate, train_step
-from sinkhorn_tilelang_update import RECIPE, WIDTH, update_chunked
+from sinkhorn_tilelang_update import RECIPE, WEIGHT_STEP, WIDTH, update_chunked
 
 PHASES = ("h2d", "prepare", "iterations", "writeback", "d2h")
 CASES = (("hbm", "baseline"), ("hbm", "fused_prepare_writeback"), ("ddr", "baseline"),
          ("ddr", "fused_prepare_writeback"), ("ddr", "fused_prepare_writeback"), ("ddr", "baseline"))
 
 
-def update_shard(table, kernel, events=None, trace=False):
+def update_shard(table, kernel, events=None, trace=False, *, weight_step=WEIGHT_STEP, reduction_probe=None):
     """W and M on the host are authoritative across steps. G is produced on device."""
     device = table.gradient.device
     on_host = table.weight.device.type == "cpu"
@@ -53,12 +53,13 @@ def update_shard(table, kernel, events=None, trace=False):
     callback = mark if events is not None else None
     with label("Engram/SinkhornMomentum"):
         if kernel == "baseline":
-            keep = update(*tensors, RECIPE, phase_end=callback)
+            keep = update(*tensors, RECIPE, phase_end=callback, weight_step=weight_step)
         elif master is not None:
             keep = update_chunked(*tensors, 131_072, "fused_prepare_writeback",
-                                  phase_end=callback, host_master=master)
+                                  phase_end=callback, host_master=master, weight_step=weight_step)
         else:
-            keep = update_chunked(*tensors, 131_072, kernel, phase_end=callback)
+            keep = update_chunked(*tensors, 131_072, kernel, phase_end=callback,
+                                  weight_step=weight_step, reduction_probe=reduction_probe)
     mark()
     if on_host:
         with label("Engram/commit_W_M_D2H"):

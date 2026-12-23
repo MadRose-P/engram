@@ -59,7 +59,7 @@ $$
 
 `get_momentum_norm_kernel` 给每个向量核分配 16 行一个 tile，用双缓冲交错搬运与向量计算。每行 256 维分四段，每段 64 个元素。核内读取 G 和旧 M，沿用官方 `vmadd` 更新 M 的顺序，再用 `vaxpy` 生成 A。每段累加 A 的平方，按 `(0 + 2) + (1 + 3)` 的树顺序合并四段，做行内求和与开方。A 留在该核的向量计算过程中，核只把新 M 和每行一个范数 `length[i]` 写回 HBM。保留这个算术顺序也保留了各条指令的舍入点，便于对照阈值附近和 FP8 舍入附近的输入。[动量与行范数核](validation/sinkhorn_tilelang_recompute.py#L217)
 
-调用方在每卡对行范数求和，对这个 FP32 标量执行一次 AllReduce。阈值为 `tau × 全局范数和 / 全局行数`。两套核都用严格大于生成 `keep`，令 `row_scale[i]` 初始为 1 或 0。筛选依据是含历史动量的 A，所以当前 G 为零的行仍可能参与更新。PTB 调用按四卡等长物理分片计算分母。独立 HBM 接口可传真实 `global_rows` 并接收去 padding 的局部视图。[阈值、掩码与独立接口](validation/sinkhorn_tilelang_update.py#L65)
+调用方在每卡对行范数求和，对这个 FP32 标量执行一次 AllReduce。阈值为 `tau × 全局范数和 / 全局行数`。两套核都用严格大于生成 `keep`，令 `row_scale[i]` 初始为 1 或 0。筛选依据是含历史动量的 A，所以当前 G 为零的行仍可能参与更新。PTB 调用按四卡等长物理分片计算分母。独立 HBM 接口可传真实 `global_rows` 并接收去 padding 的局部视图。[阈值、掩码与独立接口](validation/sinkhorn_tilelang_update.py#L66)
 
 ## 中间五轮如何用重计算换掉大矩阵
 
@@ -83,7 +83,7 @@ global_sums = AllReduceSUM(local_sums)
 c[j] = c[j] / (sqrt(global_sums[j]) + eps)
 ~~~
 
-一行归一化时，核把每个维度的平方直接加到片上的列累加器。该核处理完分到的所有行，才向 HBM 写一行 256 维累加结果。随后复用官方 `engram_sinkhorn_step_reduce` 把同卡各核的结果合成一个 256 维 FP32 向量，每卡提交的输入是 **1 KiB**。全局和返回后，每卡用同样的方式更新列缩放。下一轮行范数取决于这个全局列缩放，因此每一轮都要等自己的归约结束。[行归一化和分核列平方和](validation/sinkhorn_tilelang_recompute.py#L33) · [本卡归约与 HCCL](validation/sinkhorn_tilelang_update.py#L74)
+一行归一化时，核把每个维度的平方直接加到片上的列累加器。该核处理完分到的所有行，才向 HBM 写一行 256 维累加结果。随后复用官方 `engram_sinkhorn_step_reduce` 把同卡各核的结果合成一个 256 维 FP32 向量，每卡提交的输入是 **1 KiB**。全局和返回后，每卡用同样的方式更新列缩放。下一轮行范数取决于这个全局列缩放，因此每一轮都要等自己的归约结束。[行归一化和分核列平方和](validation/sinkhorn_tilelang_recompute.py#L33) · [本卡归约与 HCCL](validation/sinkhorn_tilelang_update.py#L86)
 
 向量核以 256 行为批次调度并设置四级缓冲，在 Unified Buffer 里用 `matrix_ub[256]` 暂存当前行。第一遍重建该行的方向、施加行列缩放并求行范数，第二遍读片上的这一行，乘倒数并直接累加列平方。更新后的行缩放回写 HBM。当前核还写出每行一个 `row_norm`，后续阶段只读取累计的行缩放。每张表先做一次阈值标量归约，再做五次列向量归约。最后一次行归一化在写回核内完成，对应配置的 K=11。[核内 UB 和回写](validation/sinkhorn_tilelang_recompute.py#L57)
 
@@ -112,13 +112,13 @@ $$
 
 数一行数据在一个训练步里的经历，$M_t$ **只更新一次**。初始方向 $A_i$ **共计算七次**，准备阶段一次、五轮各一次、最终写回一次。每次算出的方向只活到当前核用完这行。最后一次连 $D_i$ 和用于更新的 FP32 权重也留在片上，写回 HBM 的是更新后的 FP8 权重。
 
-`get_writeback_kernel` 同样按 16 行分 tile、双缓冲。读 G、已更新的 M、旧 FP8 W，以及累计的行列缩放。每行在核内重建 A 后，按官方 256 维 finalizer 的归约树求行范数。把每个坐标乘以 `sqrt(256) / (norm + eps)` 得到最终方向 D。随后在同一核内把旧 W 从 E4M3FN 解包为 FP32，用 `vaxpy` 执行 `W - (lr × gamma) × D`，限幅到 `[-448, 448]`，转换为 FP8，直接写回原来的 W。D 与转换后的 FP32 权重计算都留在这个核里。[原地 FP8 写回核](validation/sinkhorn_tilelang_recompute.py#L138) · [写回调用和步长](validation/sinkhorn_tilelang_update.py#L110)
+`get_writeback_kernel` 同样按 16 行分 tile、双缓冲。读 G、已更新的 M、旧 FP8 W，以及累计的行列缩放。每行在核内重建 A 后，按官方 256 维 finalizer 的归约树求行范数。把每个坐标乘以 `sqrt(256) / (norm + eps)` 得到最终方向 D。随后在同一核内把旧 W 从 E4M3FN 解包为 FP32，用 `vaxpy` 执行 `W - (lr × gamma) × D`，限幅到 `[-448, 448]`，转换为 FP8，直接写回原来的 W。D 与转换后的 FP32 权重计算都留在这个核里。[原地 FP8 写回核](validation/sinkhorn_tilelang_recompute.py#L138) · [写回调用和步长](validation/sinkhorn_tilelang_update.py#L131)
 
 `update_chunked` 的 `chunk_rows` 参数服务较早的分块方案。双融合的三个向量核各接收整块本卡分片，由上述 16 行和 256 行 tile 在设备内部调度。PTB 的 W/M 主机搬运也按整片进行，两张表串行走完上卡、计算、回写和副本刷新。[模式选择与内核入口](validation/sinkhorn_tilelang_update.py#L32)
 
 ## 精度和边界
 
-- 当前独立入口要求同卡、连续的 `[local_valid_rows, 256]` 张量，W 为无块比例 E4M3FN，G 为 BF16，M 为 FP32。中间向量运算用 FP32。官方 SIMD 算术顺序、归约树与 FP8 限幅都影响最后写回的字节。主机查表的 BF16 副本由已经量化的 W 转换得到。[输入约束](validation/sinkhorn_tilelang_update.py#L137)
+- 当前独立入口要求同卡、连续的 `[local_valid_rows, 256]` 张量，W 为无块比例 E4M3FN，G 为 BF16，M 为 FP32。中间向量运算用 FP32。官方 SIMD 算术顺序、归约树与 FP8 限幅都影响最后写回的字节。主机查表的 BF16 副本由已经量化的 W 转换得到。[输入约束](validation/sinkhorn_tilelang_update.py#L144)
 - 全局某列的平方和为零时，仅融合写回和双融合·不卸载都将其列缩放置零，防止连续除以极小的 `eps` 后溢出。空分片提交零列平方和，仍参与集体通信。边界对照中的官方核·不卸载也开启零列保护，覆盖零列、空分片、尾块、阈值与 FP8 舍入。[边界对照脚本](validation/check_sinkhorn_writeback.py) · [边界原始结果](validation/sinkhorn_writeback_edge_results.json)
 - 四卡稠密更新对比了最终 FP8 W、FP32 M 与保留行掩码。256 步 PTB 主机卸载训练对比了逐步 loss、预测及末步全量状态摘要。验证范围是这里的精度组合和测试分片。[稠密更新对照](validation/sinkhorn_dense_writeback_results.json) · [PTB 对照](SINKHORN_PTB_VALIDATION.md)
 

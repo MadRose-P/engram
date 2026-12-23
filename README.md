@@ -2,7 +2,7 @@
 
 [按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
 
-**12 月 23 日组内预审**　[SinkhornMomentum RFC 草稿](RFC_SINKHORN_MOMENTUM.md) · [卡数变化对各阶段的影响](RFC_SINKHORN_MOMENTUM.md#35-卡数如何影响每个环节) · [换机交接与实验命令](SINKHORN_RFC_HANDOFF.md)
+**12 月 23 日评审定稿**　[SinkhornMomentum RFC](RFC_SINKHORN_MOMENTUM.md) · [1/2/4 卡与双表实测](SINKHORN_RFC_HANDOFF.md) · [FP8 写回判定](RFC_SINKHORN_MOMENTUM.md#41-实验结果与精度判定) · [显存、时间和归约等待图](validation/rfc-20261223/review.png)
 
 **12 月 23 日三组对照**　[以官方核·不卸载为基线，看双融合和卸载各省多少显存、花多少时间](SINKHORN_PLACEMENT.md) · [一页图](validation/profiling/placement-20261223/comparison.png) · [三份 MindStudio 库](validation/profiling/placement-20261223/mindstudio-placement.zip)
 
@@ -12,7 +12,9 @@
 
 本项目研究在昇腾 NPU 上训练 DeepSeek-V4.1-Flash 时，如何把 Engram 记忆表和优化器状态放在主机内存里。我们关心这样能省下多少设备显存，以及取数、传输梯度和更新权重分别需要多少时间。
 
-四张 Ascend 950DT 的[双表 PTB 训练](SINKHORN_PTB_VALIDATION.md)中，从官方核·卸载换成双融合·卸载，256 步 loss 一致，单卡整步张量峰值从 16.38 GB 降到 7.16 GB。默认配方下 FP8 权重很少改变。另一次[放大更新量的写回对照](SINKHORN_LIVE_UPDATES.md)中，连续 32 步、64 次表更新的权重字节、动量数值和掩码差异均为零。
+新机四卡双表 PTB 中，与官方核不卸载相比，双融合不卸载把两表更新 P50 从 104.45 ms 降到 78.39 ms，单卡整步张量峰值从 20.23 GB 降到 11.26 GB。再卸载可降到 7.15 GB，但整步从 801.80 ms 增至 1,191.39 ms。默认步长下，官方核路径也复现了 FP32 减法有变化、转为 FP8 后数值不变的现象。
+
+此前四张 Ascend 950DT 的[双表 PTB 训练](SINKHORN_PTB_VALIDATION.md)中，从官方核·卸载换成双融合·卸载，256 步 loss 一致，单卡整步张量峰值从 16.38 GB 降到 7.16 GB。默认配方下 FP8 权重很少改变。另一次[放大更新量的写回对照](SINKHORN_LIVE_UPDATES.md)中，连续 32 步、64 次表更新的权重字节、动量数值和掩码差异均为零。
 
 ## 四种方案
 

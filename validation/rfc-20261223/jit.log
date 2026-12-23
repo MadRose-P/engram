@@ -1,0 +1,14 @@
+2026-12-23 15:41:36  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `engram_sinkhorn_momentum_kernel_asc` with `out_idx=None`
+2026-12-23 15:41:42  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `engram_sinkhorn_momentum_kernel_asc`
+2026-12-23 15:41:42  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `engram_sinkhorn_step_kernel_asc` with `out_idx=None`
+2026-12-23 15:41:49  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `engram_sinkhorn_step_kernel_asc`
+2026-12-23 15:41:50  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `engram_sinkhorn_step_reduce_kernel_asc` with `out_idx=None`
+2026-12-23 15:41:54  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `engram_sinkhorn_step_reduce_kernel_asc`
+2026-12-23 15:41:55  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `engram_sinkhorn_finalize_kernel_asc` with `out_idx=None`
+2026-12-23 15:42:00  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `engram_sinkhorn_finalize_kernel_asc`
+2026-12-23 15:42:04  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `momentum_norm` with `out_idx=None`
+2026-12-23 15:42:10  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `momentum_norm`
+2026-12-23 15:42:11  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `recompute_step_kernel` with `out_idx=None`
+2026-12-23 15:42:18  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `recompute_step_kernel`
+2026-12-23 15:42:19  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:142): TileLang begins to compile kernel `writeback` with `out_idx=None`
+2026-12-23 15:42:25  [TileLang:tilelang.jit.kernel:INFO] (kernel.py:150): TileLang completes to compile kernel `writeback`

@@ -29,7 +29,7 @@ from tile_kernels.torch.engram import (
 
 
 def update(weight, momentum, grad, recipe, reference=False, *, group=None, global_rows=None,
-           weight_step=0.001 * 0.18, guard_zero_cols=False, phase_end=None):
+           weight_step=0.001 * 0.18, guard_zero_cols=False, phase_end=None, before_cast=None):
     beta, tau, eps, k = recipe
     prepare = engram_sinkhorn_momentum_update_ref if reference else engram_sinkhorn_momentum_update
     finish = engram_sinkhorn_finalize_ref if reference else engram_sinkhorn_finalize
@@ -64,6 +64,8 @@ def update(weight, momentum, grad, recipe, reference=False, *, group=None, globa
         phase_end()
     direction = finish(base, row, col, eps, math.sqrt(weight.size(1)))
     result = weight.float().sub_(direction, alpha=weight_step)
+    if before_cast is not None:
+        before_cast(weight, result, keep)
     weight.copy_(result.clamp_(-448, 448))
     return keep
 

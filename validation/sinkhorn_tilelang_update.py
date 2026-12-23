@@ -30,7 +30,8 @@ def reconstruct(gradient, momentum, beta):
 
 
 def update_chunked(weight, momentum, grad, chunk_rows, mode, *, group=None, global_rows=None,
-                   recipe=RECIPE, weight_step=WEIGHT_STEP, phase_end=None, host_master=None):
+                   recipe=RECIPE, weight_step=WEIGHT_STEP, phase_end=None, host_master=None,
+                   reduction_probe=None):
     """Update an unpadded HBM row shard. Pass its shard group and true global row count."""
     beta, tau, eps, k = recipe
     rows = weight.size(0)
@@ -63,7 +64,10 @@ def update_chunked(weight, momentum, grad, chunk_rows, mode, *, group=None, glob
         lengths = torch.linalg.vector_norm(base, dim=1)
 
     total = lengths.sum()
-    dist.all_reduce(total, group=group)
+    if reduction_probe is not None:
+        reduction_probe(total, group)
+    else:
+        dist.all_reduce(total, group=group)
     if global_rows is None:
         global_rows = rows * dist.get_world_size(group)
     keep = lengths > total / global_rows * tau
@@ -99,7 +103,10 @@ def update_chunked(weight, momentum, grad, chunk_rows, mode, *, group=None, glob
         else:
             _, partial = engram_sinkhorn_step(base, row_scale, col_scale, eps)
             engram_sinkhorn_step_reduce(partial, sums)
-        dist.all_reduce(sums, group=group)
+        if reduction_probe is not None:
+            reduction_probe(sums, group)
+        else:
+            dist.all_reduce(sums, group=group)
         if fused_writeback:
             # Inactive columns stay zero even through multiple iterations with tiny epsilon.
             active = sums > 0

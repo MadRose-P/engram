@@ -42,7 +42,7 @@
 搜 `Engram/01_prepare`，对齐下面两边第一块大任务。先看毫秒级的长条，再放大到几十微秒看阈值。
 
 - **官方核·卸载**：`engram_sinkhorn_momentum_kernel_asc_kernel`（266212，3.083 ms）更新动量并输出整片方向 `base`；`LinalgVectorNorm`（266213，1.058 ms）重读 `base` 求每行范数；经过阈值判断后，`MaskedFill`（266227，1.826 ms）把未过筛行的方向置零。这三块之间还有短任务。
-- **双融合·卸载**：`momentum_norm_kernel`（266326，2.731 ms）在更新动量的同时算好行范数，不把整片 `base` 存进显存。未过筛行对应的行缩放为 0，后面直接乘这个缩放，不再单独扫整表置零。[准备核](validation/sinkhorn_tilelang_recompute.py#L217) · [过筛代码](validation/sinkhorn_tilelang_update.py#L63)
+- **双融合·卸载**：`momentum_norm_kernel`（266326，2.731 ms）在更新动量的同时算好行范数，不把整片 `base` 存进显存。未过筛行对应的行缩放为 0，后面直接乘这个缩放，不再单独扫整表置零。[准备核](validation/sinkhorn_tilelang_recompute.py#L217) · [过筛代码](validation/sinkhorn_tilelang_update.py#L66)
 - **自己验证**：两边都能找到 `ReduceSum`、一次标量 `hcom_allReduce` 和 `aclnnGtTensor`（266225 / 266338），说明仍按全表阈值筛行。两边本段跨度为 **6.018 → 2.774 ms**。后面在双融合·卸载中仍能搜到 `MaskedFill`；点开第一轮的 266356，只有 **2.73 µs**，处理的是 256 个列缩放值，用于保护零列。别和原来 **1,826 µs** 的整表操作混淆。
 
 ## 四、C：中间五轮，为什么更慢还能有净收益

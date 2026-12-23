@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from statistics import mean, median
 import sys
+import threading
 
 from benchmark_sinkhorn_local import bind_rank, visible_devices
 
@@ -100,16 +101,42 @@ def signature(model, states, masks):
         for s, m in zip(states, masks, strict=True)]))
 
 
-def run_case(args, vocab, mesh, train, case, capture):
-    mode = CASES[case]
-    host = case == "fused_ddr"
-    device = train[0][0].device
+def build_case(args, vocab, device, mesh, case):
     model, states, opt = build(args, vocab, device, mesh)
-    if not host:
+    if case != "fused_ddr":
         states = [ResidentTable(s) for s in states]
         for table in states:
             model.model.layers[table.layer_id].engram.embed = table
         gc.collect()
+    return model, states, opt
+
+
+def sample_device(device, step):
+    """Sample total device use on a separate step, including non-framework allocations."""
+    done = threading.Event()
+    samples = []
+
+    def poll():
+        torch.npu.set_device(device)
+        while not done.is_set():
+            free, total = torch.npu.mem_get_info(device)
+            samples.append(total - free)
+            done.wait(.002)
+
+    worker = threading.Thread(target=poll)
+    worker.start()
+    try:
+        step()
+    finally:
+        done.set()
+        worker.join()
+    return gather(dict(samples=len(samples), min_bytes=min(samples), max_bytes=max(samples)))
+
+
+def run_case(args, vocab, mesh, train, case, capture):
+    mode = CASES[case]
+    host = case == "fused_ddr"
+    model, states, opt = build_case(args, vocab, train[0][0].device, mesh, case)
 
     def update(state):
         return state.update(mode) if host else update_shard(state, mode)
@@ -140,9 +167,13 @@ def run_case(args, vocab, mesh, train, case, capture):
         if i == args.steps:
             final = signature(model, states, masks)
         del masks
-    if capture:
+    result = dict(case=case, rows_per_rank=states[0].weight.shape[0], records=records, final=final)
+    if args.sample_device:
+        result["device_usage"] = sample_device(train[-1][0].device, lambda: train_step(
+            model, states, opt, train[-1][0], mode, None, table_update=update))
+    elif capture:
         train_step(model, states, opt, train[-1][0], mode, None, table_update=trace)
-    return dict(case=case, rows_per_rank=states[0].weight.shape[0], records=records, final=final)
+    return result
 
 
 def summarize(report):
@@ -154,6 +185,7 @@ def summarize(report):
         rows = [sample for run in runs for sample in run]
         values = dict(n=len(rows), allocated=max(r["allocated"] for r in rows),
                       reserved=max(r["reserved"] for r in rows),
+                      update_allocated=max(r["update_allocated"] for r in rows),
                       before_update=max(r["before_update_allocated"] for r in rows),
                       targets_per_s=report["targets_per_step"] * 1000 / mean(r["step_ms"] for r in rows))
         for key in ("step_ms", "update_ms"):
@@ -171,26 +203,32 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--steps", type=int, default=24)
     p.add_argument("--warmup", type=int, default=6)
-    p.add_argument("--trace", action="store_true", help="Profile layer 1 on a separate step after timing")
+    diagnostics = p.add_mutually_exclusive_group()
+    diagnostics.add_argument("--trace", action="store_true", help="Profile layer 1 on a separate step after timing")
+    diagnostics.add_argument("--sample-device", action="store_true", help="Poll total card use on a separate step")
     p.set_defaults(seed=1541, rows=3_000_000, length=128, batch=4, row_counts=False)
     args = p.parse_args()
     if not 0 <= args.warmup < args.steps:
         p.error("Need at least one measured step")
+    if (args.output / "results.json").exists():
+        p.error("Choose a new output directory")
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     torch.npu.set_device(device)
     torch.use_deterministic_algorithms(True, warn_only=True)
     dist.init_process_group("hccl", device_id=device)
     try:
-        if dist.get_world_size() != 2:
-            raise ValueError("Use two ranks to match the December 22 PTB experiment")
+        ranks = dist.get_world_size()
+        if ranks not in (1, 2, 4):
+            raise ValueError("Use one, two or four local ranks")
         mesh = dist.device_mesh.DeviceMesh.from_group(dist.group.WORLD, "npu")
         vocab, splits = corpus(args.ptb)
-        train = batches(splits["train"], args.batch, args.length, device, args.steps + int(args.trace))
+        train = batches(splits["train"], args.batch, args.length, device, args.steps + int(args.trace or args.sample_device))
         args.output.mkdir(parents=True, exist_ok=True)
         report = dict(seed=args.seed, ranks=dist.get_world_size(), cards=visible_devices(),
                       torch=str(torch.__version__), torch_npu=torch_npu.__version__, tilelang=tilelang.__version__,
                       device=torch.npu.get_device_name(), recipe=RECIPE, weight_step=WEIGHT_STEP, width=WIDTH,
-                      steps=args.steps, warmup=args.warmup, targets_per_step=args.batch * args.length * 2,
+                      steps=args.steps, warmup=args.warmup, targets_per_step=args.batch * args.length * ranks,
+                      cpu_affinity=gather(sorted(os.sched_getaffinity(0))),
                       trace_step=args.steps + 1 if args.trace else None,
                       train_sha256=hashlib.sha256((args.ptb / "ptb.train.txt").read_bytes()).hexdigest(),
                       runs=[], passed=False)

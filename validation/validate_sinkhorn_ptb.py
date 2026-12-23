@@ -130,11 +130,13 @@ class State:
         self.gradient.index_copy_(0, indices.to(self.gradient.device), grad.to(self.gradient.device))
         self.table.clear_sparse_gradient()
 
-    def update(self, mode, events=None, refresh_times=None, trace=False, probe=False):
+    def update(self, mode, events=None, refresh_times=None, trace=False, probe=False, *,
+               weight_step=WEIGHT_STEP, reduction_probe=None):
         if mode == 'frozen':
             # Preserve lookup, backward and gradient collection. No W/M change.
             return None
-        mask = update_shard(self, mode, events=events, trace=trace)
+        mask = update_shard(self, mode, events=events, trace=trace, weight_step=weight_step,
+                            reduction_probe=reduction_probe)
         label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
         with label:
             # The blocking mask copy on the same stream waits for the W/M commit.
@@ -232,7 +234,19 @@ def build(args, vocab, device, mesh, *, depth=6, layers=(1, 4)):
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.0005, weight_decay=0.0, foreach=False)
     for m, t in zip(modules, tables, strict=True):
-        t.shard_(mesh)
+        if mesh.size() == 1:
+            # The pinned branch only materializes EP>1. For the single-owner
+            # control, initialize its local storage and reuse TorchHostFetch.
+            from fsdp_turbo.models.deepseek.deepseek_v41.engram.host_offload_engram import TorchHostOffloadEngram
+            if not isinstance(t, TorchHostOffloadEngram) or t.slots_per_hash != 1:
+                raise ValueError("Single-owner control needs a one-slot Torch host table")
+            t.mesh, t.local_rows = mesh, t.num_embeddings
+            local = torch.empty(t.weight.shape, dtype=t.weight.dtype, pin_memory=t.pin_memory, device="cpu")
+            t.weight = torch.nn.Parameter(local, requires_grad=t.weight.requires_grad)
+            t.weight._engram_host_offload = True
+            t._grad_keepalive = torch.zeros((), device=device, requires_grad=True)
+        else:
+            t.shard_(mesh)
         m.embed = t
     states = [State(t, args.checkpoint, i, device, args.row_counts) for t, i in zip(tables, (1, 14), strict=True)]
     return model, states, optimizer
