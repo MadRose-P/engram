@@ -1,5 +1,7 @@
 # FSDPTurbo 的 Engram 训练卸载实现
 
+本页记录早期 ActiveRowAdam 分支，适合查哈希、门控和分片入口。当前六层实验中，主干用 AdamW，两张表用 SinkhornMomentum。两者的状态大小、哪些行需要更新、要不要做跨卡列统计都不同。[先看训练过程](SINKHORN_WALKTHROUGH.md) · [当前实验的对照条件](SINKHORN_RFC_HANDOFF.md)
+
 **带教分支优化的是训练步末尾的表更新。** 原有实现已经能把 Engram 权重按行分片，保存在 CPU 内存中，前向时按需取行，反向时汇总梯度。分支要解决的问题是：当一次训练命中本地分片的大半行时，在 CPU 上逐行收集、计算、写回，可能比分块送到 NPU 连续计算更慢。
 
 ## 本地代码版本

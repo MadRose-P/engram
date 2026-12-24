@@ -1,5 +1,7 @@
 # 四卡 Engram 主机卸载训练的 Penn Treebank 对照
 
+本页用四卡、六层、双表比较两套**都卸载**的更新核。需要对照不卸载时，读[新机 A/B/C 实验](SINKHORN_RFC_HANDOFF.md)；想知道为什么 loss 相同还不能排除漏写，读[冻结表和 FP32 主权重对照](SINKHORN_PRECISION.md)。
+
 2026 年 12 月 18 日补测了不同激活率、首步 FP8 舍入以及设备 PIPE。[受控实验与原始采集](SINKHORN_ACTIVITY.md)
 
 ## 四卡实测结果

@@ -2,7 +2,7 @@
 
 [Timeline 实操：按 Task ID 逐块看写回、准备、五轮归一化和拷贝](SINKHORN_TIMELINE_GUIDE.md) · [同尺度时间线读图卡](validation/profiling/focus-20261222/timeline-guide.png)
 
-本页两组都卸载，回答的是换核的收益。[12 月 23 日三组对照](SINKHORN_PLACEMENT.md)以官方核·不卸载为基线，单独测量双融合与卸载带来的变化。
+本页固定比较**官方核·卸载 → 双融合·卸载**。两边输入相同，都用主机查表副本，逐表整片搬运 W/M；计时只截取从动量准备到 FP8 写回的设备段。[12 月 23 日三组对照](SINKHORN_PLACEMENT.md)以官方核·不卸载为基线，单独测量双融合与卸载带来的变化。
 
 **先打开[核心对照包](validation/profiling/focus-20261222/mindstudio-core.zip)，搜 `Engram/03_writeback`。** 同一份 PTB 梯度下，官方核·卸载换成双融合·卸载，单表设备更新从 **51.82 降到 38.93 ms**。其中写回省了 10.83 ms，贡献最大。rank 0 更新时的张量峰值从 **16.38 降到 7.15 GB**。两组都卸载，差异来自换核。24.9% 是设备更新耗时降幅，不能用作整步训练加速比。
 

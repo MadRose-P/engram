@@ -1,43 +1,49 @@
 # Engram 训练卸载
 
-[按时间查阅每轮实验、讨论和决定](HISTORY.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [融合验收与权重精度对照](SINKHORN_PRECISION.md)
+我们在昇腾 NPU 上研究两个问题：**怎样用更少的显存完成一次 SinkhornMomentum 更新？两张 Engram 表仍放不下时，能否把状态放在主机，并让搬运少耽误训练？**
 
-**12 月 23 日流水改进**　[反向期间更新和后台刷新](SINKHORN_EARLY_OVERLAP.md) · [时序与等待图](validation/overlap-20261223/overlap.png)。六层四卡双表，均步从原跨步流水的 982.07 ms 降到 798.55 ms，接近同场不卸载的 800.67 ms。该原型要求每张表梯度就绪后可以独立提交。
-
-**12 月 23 日第一版流水实验**　[六层双表能隐藏多少 H2D 和 D2H](SINKHORN_OVERLAP.md) · [四卡计时](validation/overlap4.json) · [双卡写回核验](validation/overlap_live2.json)。连续训练且计入末步排空后，跨步流水比串行卸载每步少 195.61 ms，收回约一半的卸载时间差。
-
-**12 月 23 日评审定稿**　[SinkhornMomentum RFC](RFC_SINKHORN_MOMENTUM.md) · [1/2/4 卡与双表实测](SINKHORN_RFC_HANDOFF.md) · [FP8 写回判定](RFC_SINKHORN_MOMENTUM.md#41-实验结果与精度判定) · [显存、时间和归约等待图](validation/rfc-20261223/review.png)
-
-**12 月 23 日三组对照**　[以官方核·不卸载为基线，看双融合和卸载各省多少显存、花多少时间](SINKHORN_PLACEMENT.md) · [一页图](validation/profiling/placement-20261223/comparison.png) · [三份 MindStudio 库](validation/profiling/placement-20261223/mindstudio-placement.zip)
-
-**MindStudio 单表对照**　[跟着 Stream 61 逐块看](SINKHORN_TIMELINE_GUIDE.md) · [收益图](validation/profiling/focus-20261222/overview.png) · [核心时间线和 Memory](validation/profiling/focus-20261222/mindstudio-core.zip) · [实验与显存峰值](SINKHORN_FOCUS.md)
-
-**本轮答疑**　[过筛行为什么多于命中行](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多) · [覆盖率和计时表怎么读](SINKHORN_ACTIVITY.md#覆盖率和计时表怎么读) · [四种方案的显存](SINKHORN_ACTIVITY.md#设备更新和含卸载更新各占多少显存) · [FP8 舍入影响哪项验收](SINKHORN_PRECISION.md#如何向专家确认验收范围)
-
-本项目研究在昇腾 NPU 上训练 DeepSeek-V4.1-Flash 时，如何把 Engram 记忆表和优化器状态放在主机内存里。我们关心这样能省下多少设备显存，以及取数、传输梯度和更新权重分别需要多少时间。
-
-新机四卡双表 PTB 中，与官方核不卸载相比，双融合不卸载把两表更新 P50 从 104.45 ms 降到 78.39 ms，单卡整步张量峰值从 20.23 GB 降到 11.26 GB。再卸载可降到 7.15 GB，但整步从 801.80 ms 增至 1,191.39 ms。默认步长下，官方核路径也复现了 FP32 减法有变化、转为 FP8 后数值不变的现象。
-
-此前四张 Ascend 950DT 的[双表 PTB 训练](SINKHORN_PTB_VALIDATION.md)中，从官方核·卸载换成双融合·卸载，256 步 loss 一致，单卡整步张量峰值从 16.38 GB 降到 7.16 GB。默认配方下 FP8 权重很少改变。另一次[放大更新量的写回对照](SINKHORN_LIVE_UPDATES.md)中，连续 32 步、64 次表更新的权重字节、动量数值和掩码差异均为零。
+**先读[从 Attention 到 SinkhornMomentum：跟着第 7 行走完一次训练](SINKHORN_WALKTHROUGH.md)**。从猜下一个词开始，手算一行权重怎样更新。准备给专家讲时，再读[交流讲稿](SINKHORN_BRIEFING.md)和[正式 RFC](RFC_SINKHORN_MOMENTUM.md)。
 
 ## 四种方案
 
-名字前半段说明**用哪套核计算**，后半段说明**两步之间把权重 W 和动量 M 存在哪里**。四种方案都在 NPU 上执行同一个 SinkhornMomentum 算法。对照实验的更新输入为 FP8 W、FP32 M 和设备上的 BF16 梯度 G；早期另测的梯度格式在各表单列。
+名字前半段表示**更新核**，后半段表示**两步之间权重 W、动量 M 存在哪里**。四种方案都在 NPU 上执行 SinkhornMomentum。A、B、C 是三组评审对照的固定代号；**C 在评审表中固定为串行卸载**。另一组“官方核·卸载”用于同样卸载时比较两套核。
 
-| 统一名称 | 设备更新 | W/M 跨步位置 | 原始数据中的放置 / 模式 |
-|---|---|---|---|
-| **官方核·不卸载** | DeepSeek 四类核，调用端写回 FP8 | NPU 显存（HBM） | `hbm` / `baseline` |
-| **官方核·卸载** | 同上 | 主机内存（DDR），每步整片往返 | `ddr` / `baseline` |
-| **双融合·不卸载** | 本项目融合准备和写回 | NPU 显存（HBM） | `hbm` / `fused_prepare_writeback` |
-| **双融合·卸载** | 同上 | 主机内存（DDR），每步整片往返 | `ddr` / `fused_prepare_writeback` |
+| 固定名称 | 更新核 | W/M 跨步位置 | 每步 W/M 搬运 | 原始放置 / 模式 |
+|---|---|---|---|---|
+| A 官方核·不卸载 | DeepSeek 四类核＋调用端写回 | NPU 显存（HBM） | 无 | `hbm` / `baseline` |
+| B 双融合·不卸载 | 融合准备＋重建方向＋融合写回 | NPU 显存（HBM） | 无 | `hbm` / `fused_prepare_writeback` |
+| C 双融合·卸载 | 融合准备＋重建方向＋融合写回 | 主机内存（DDR） | 每表整片往返 | `ddr` / `fused_prepare_writeback` |
+| 官方核·卸载 | DeepSeek 四类核＋调用端写回 | 主机内存（DDR） | 每表整片往返 | `ddr` / `baseline` |
 
 **“官方核”只说明四类设备核的来源。** [DeepSeek 接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py#L141)提供动量、行归一化与列统计、卡内列归约、最终方向。[本项目调用端](validation/benchmark_sinkhorn_tilelang.py#L31)补齐全表筛行、跨卡归约、学习率和 FP8 写回。两种卸载方案共用[项目的主机搬运流程](validation/benchmark_sinkhorn_offload_training.py#L26)。因此“官方核·卸载”是本项目搭建的对照，不能称作 DeepSeek 的官方卸载训练实现。
 
 **“双融合”指两个位置。** 第一处合并动量更新和初始行范数，第二处合并最终行归一化和 FP8 写回。中间五轮按需重建方向，复用官方卡内列归约核。[仅融合写回等中间版本](SINKHORN_OFFICIAL_VALIDATION.md#四卡满尺寸稠密更新)、官方 PyTorch 参考、同事版 FP8 全 DDR 和 ActiveRowAdam 各自单列。阅读原始数据时，单看 `baseline` 或 `fused_prepare_writeback` 不能判断是否卸载；还要看放置方式或实验入口。
 
+## 先看哪一组对照
+
+以下均为单机四卡、六层 PTB、两张表。每个数字只与**同一行**的对照相减。峰值指每卡整步已分配张量，GB 按十进制。
+
+| 想回答的问题 | 同场对照 | 整步时间 ms | 峰值 GB |
+|---|---|---:|---:|
+| 不卸载，换核有多少收益？ | A 官方核·不卸载 → B 双融合·不卸载 | P50：833.35 → 801.80 | 20.228 → 11.259 |
+| 用双融合，改成串行卸载的代价？ | B 双融合·不卸载 → C 双融合·卸载 | P50：801.80 → 1,191.39 | 11.259 → 7.153 |
+| 都用双融合·卸载，能否少等搬运和刷新？ | 串行卸载 → 反向提前更新＋后台刷新 | 含排空均步：1,183.53 → 798.55 | 7.159 → 7.428 |
+| 这个流水与同场不卸载相比如何？ | 双融合·不卸载 → 双融合·卸载（反向提前更新＋后台刷新） | 含排空均步：800.67 → 798.55 | 11.267 → 7.428 |
+
+前两行是[逐步同步的评审实验](SINKHORN_RFC_HANDOFF.md)，后两行是[连续计时的流水实验](SINKHORN_EARLY_OVERLAP.md)。流水各组沿用[固定调度名称和代码键](SINKHORN_EARLY_OVERLAP.md#调度对照表)。默认步长下 30 步均值接近，只能说明这次短测接近持平。提前更新要求每张表梯度就绪后能独立提交；需等全局裁剪或跳步决定时，不能直接沿用。
+
+**正确性另看。** 默认步长下，A 也出现 FP32 减法后数值改变、转回 FP8 后数值不变。三组同条件结果一致，放大步长后也能对齐实际写回。这回答了实现有无额外漏写；产品配方能否有效训练还需单独验收。[写回判定](RFC_SINKHORN_MOMENTUM.md#41-实验结果与精度判定)
+
 ## 阅读顺序
 
-1. 用「南京长江大桥」理解加入 Engram 前后模型怎样预测下一个词，再用一张小表走完一步卸载训练。[Engram 原理与训练卸载](ENGRAM_EXPLAINED.md)
-2. 对照 FSDPTurbo 的代码入口、带教分支的改动和四卡示例配置。[训练代码笔记](CODE_NOTES.md)
-3. 从一张三行两列的表推导完整的 Engram 参数更新，对照官方和社区实现。[SinkhornMomentum 公式、源码与测试](SINKHORN_MOMENTUM.md)
-4. 对照 TileLang 核、跨卡归约和 FP8 写回，区分单表更新与双表训练的显存峰值。[双融合实现](SINKHORN_FUSED_IMPLEMENTATION.md)
+1. [跟着第 7 行走完一次训练](SINKHORN_WALKTHROUGH.md)：用一句话理解前向、反向、分片、两种副本、裁剪和写回。需要更多背景时，读[查表与路由](ENGRAM_EXPLAINED.md)。
+2. [SinkhornMomentum 公式与手算](SINKHORN_MOMENTUM.md)：先读第 1–3 节，亲手算一遍三行两列；再看[双融合实现](SINKHORN_FUSED_IMPLEMENTATION.md)，理解为什么少三块大矩阵。
+3. [评审实验与复现](SINKHORN_RFC_HANDOFF.md)：看 A/B/C、单双表和 1/2/4 卡；[精度专题](SINKHORN_PRECISION.md)解释为什么 loss 相同还不够。
+4. [第一版流水](SINKHORN_OVERLAP.md) → [调度对照与长测](SINKHORN_EARLY_OVERLAP.md)：看哪些等待移出了关键路径、不能提前更新时还剩多少收益。
+5. [专家交流讲稿](SINKHORN_BRIEFING.md)：试着不看文档，用一行表、三组数回答专家追问。然后读[正式 RFC](RFC_SINKHORN_MOMENTUM.md)：评审范围、接口、验收条件和待决事项。
+
+## 按问题查证据
+
+- **专家要看算子与显存时间线**：[双卡三组对照](SINKHORN_PLACEMENT.md) · [三组 MindStudio 库](validation/profiling/placement-20261223/mindstudio-placement.zip) · [同样卸载时的分段计时](SINKHORN_FOCUS.md) · [读懂 Stream 61](SINKHORN_TIMELINE_GUIDE.md) · [单表原始库](validation/profiling/focus-20261222/mindstudio-core.zip)
+- **专家要看权重是否真的在变**：[两组都卸载的 256 步训练](SINKHORN_PTB_VALIDATION.md) · [32 步、64 次写回核对](SINKHORN_LIVE_UPDATES.md) · [命中行与过筛行](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多)
+- **要追溯工程入口和实验版本**：[训练代码笔记](CODE_NOTES.md) · [四卡验证与合入计划](SINKHORN_ACTIVITY.md) · [按时间查实验与决定](HISTORY.md)
