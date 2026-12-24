@@ -110,44 +110,4 @@ $c_j$ 是累积缩放，当前的 $V_{ij}$ 已经含旧 $c_j$，所以新分母�
 
 行宽固定为 256 时，一张逻辑表的**每一轮列归约**，每卡提交 **256 × 4 字节 = 1 KiB** 的 FP32 统计向量。论文 K = 11 对应 5 次这样的归约，另需全表行阈值统计。1 KiB 是单次逻辑向量大小，实际链路流量和等待时间取决于组大小、集合通信算法和拓扑。表行变多时，卡内扫描、DDR/HBM 搬运及临时空间仍会增长。两层表即便同宽，也要各算各自的列分母。[官方训练系统](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS3) · [FSDPTurbo 分片更新](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L240)
 
-## 4. 官方版本做到哪里，我们的卸载解决什么
-
-在后续[四种方案](README.md#四种方案)中，官方核·不卸载和官方核·卸载都使用这里的四类设备核。卸载由本项目调用端完成。下表所述同事版 FP8 全 DDR 则将梯度也存放在主机，属于更早的独立实现。
-
-| 工程问题 | 从公开材料可以确认的结论 |
-| --- | --- |
-| 官方核怎样搬数据？ | 昇腾 `step` 从设备张量分行读入核内 UB，在片上累加后写回设备张量。这里的 `T.copy` 执行设备内搬运。四个入口没有主机 DDR 权重、主机动量、跨总线传输或更新后写回主机的接口。论文另有推理时从主机预取的路径，以及 RL rollout 将表驻留 GPU 的配置，两者各有使用场景。[昇腾实现](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L106) · [Flash 模块设计](https://arxiv.org/html/2609.19969v1#S2.SS4.SSS2) · [训练与 rollout](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS3) |
-| 官方支持什么规格、多少张卡？ | 当前昇腾行核的行数是动态维度，行宽须是 128 的倍数，256 和 768 满足这个对齐条件，168 不能直接传入。官方行迭代单测列出的最大行数为 100,001，这是测试取值。接口查询的向量核个数只描述单芯片内部并行。所查官方发布未给出 Engram 优化器的最大分片卡数、最大可训练表或 10T 端到端验收结果。[行核约束](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) · [测试形状](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tests/engram/test_engram_sinkhorn.py#L98) |
-| 我们已有的实现和证据是什么？ | 同事版 FP8 全 DDR 将 W/G/M 放在页锁定主机 DDR，CPU 与 NPU 分担方向计算，NPU 做列统计，组内归约后将新权重和动量写回 DDR。工作区仍在 HBM 保存本地分片的 FP32 方向等缓冲。它当前要求 256 维、β = 0.9、每个工作区的本地最大行数 × 256 小于 2³¹，扩大表时须结合分片规划。仓内已有双卡、两层、32 步与官方 PyTorch 核心函数拼成的整表参考对照；这是局部数值正确性的证据。[工作区约束](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L56) · [已有逐步精度验证](SINKHORN_OFFICIAL_VALIDATION.md) |
-
-因此，对是否继续做算子开发，首先需要确定目标模型每层表的行数、行宽和分片组。官方核已经覆盖卡内行归一化与列统计，可以作为计算基线。本项目要回答的是，在目标分片布局下，主机卸载能否以可接受的 DDR、HBM 和单步耗时完成跨卡更新。这个结论仍需覆盖目标分片与通信拓扑的测量。
-
-## 5. 用官方核训练 10T 模型，需要多少张 950DT？
-
-**官方算法允许把表按行分到更多设备，公开实现足以估算每个分片需要的 HBM。10T 整模能跑通、能达到什么吞吐，目前仍缺少端到端验证。** Flash 论文描述了训练系统怎样把表按行拆分、把优化器状态在副本间进一步拆分，以及怎样把梯度发回负责更新的设备。要在 950DT 集群上重现这一过程，训练框架需要接好查表通信、梯度路由和全表归约。公开的四个 Sinkhorn 核负责其中的设备内计算。[论文第 3.1.3 节](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS3) · [官方设备接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py)
-
-### 单看 Engram 更新
-
-2026-12-14 在本机执行 `npu-smi info`，8 个 `Ascend950DT` 设备的 `HBM-Usage(MB)` 总量均为 98,304。下文一张按一个这样的设备计，总容量按 **96 GiB** 换算。另设一个每卡能给所列张量 **72 GiB** 的情形，便于按实际预算重算。
-
-假设沿用论文的 FP8 表权重 W（1 字节），调用动量核时选 BF16 梯度 G（2 字节）和 FP32 动量 M（4 字节）。动量核另外分配 FP32 基础矩阵 A（4 字节），`finalize` 默认再分配同形状的 FP32 输出 Δ（4 字节）。若梯度保留到权重写回且两张表同时更新，五个大张量同时占 **15 字节/表参数**。若动量核完成后即可释放梯度，则动量阶段占 11 字节，最终归一化阶段占 13 字节，两阶段峰值降到 **13 字节/表参数**。两种调度均假设每个张量只有一份、每个分片均匀放置，掩码通过行系数处理。表中的容量仅计这些大张量，行统计、量化 scale、通信缓冲和分配器开销另计。第 1 节的 6 字节是本项目 DDR 中 W/G/M 的数据量。[论文的 FP8 存储口径](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS3) · [动量核分配 A](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py#L37) · [finalize 分配输出](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py#L148)
-
-| 10T 口径 | Engram 更新调度 | 大张量合计 | 每卡 96 GiB 的卡数下界 | 每卡 72 GiB 的卡数下界 |
-| --- | --- | ---: | ---: | ---: |
-| 含表共 10T | 保留梯度，15 字节 | 39.30 TB | 382 | 509 |
-| 含表共 10T | 提前释放梯度，13 字节 | 34.06 TB | 331 | 441 |
-| 主干 10T，另加表 | 保留梯度，15 字节 | 53.26 TB | 517 | 689 |
-| 主干 10T，另加表 | 提前释放梯度，13 字节 | 46.16 TB | 448 | 598 |
-
-例如第一行，表参数取未舍入的 $10^{13}\times196/748$，乘 15 得约 39.305 万亿字节。除以每卡 $72\times2^{30}$ 字节再向上取整，得到 **509 张**。实际放置要按每个流水线阶段分别向上取整。若两张表错峰共用工作区、或查表权重有多个副本，需按各阶段同时存活的张量重算。
-
-### 把主干也放进预算
-
-以保留 Engram 梯度的调度为例，假设主干每个参数预算 **8 字节**（举例取 BF16 权重 2、BF16 梯度 2、一份 FP32 状态 4），所有大张量均匀分片，每卡有 72 GiB 可用于这些张量。这个假设可以替换为实际各参数组的预算。Flash 的主干涉及多种优化器，额外主权重、优化器临时矩阵、激活和通信的峰值要按训练配置核算。[论文的优化器分组](https://arxiv.org/html/2609.19969v1#S2.SS5)
-
-| 10T 口径 | 主干参数 | 主干预算 + Engram 大张量 | 每卡 72 GiB 的整模容量下界 |
-| --- | ---: | ---: | ---: |
-| 含表共 10T | 约 7.38T | 59.04 + 39.30 ≈ 98.34 TB | **1,273 张** |
-| 主干 10T，另加表 | 10T | 80.00 + 53.26 ≈ 133.26 TB | **1,724 张** |
-
-这两个数回答的是“在给定精度、张量生命周期和单卡预算下，至少要多少 HBM”。判断一个实际集群能否训练，还需要最重流水线阶段的显存峰值、目标行分片大小下的查表与更新实测，以及目标每步 token 数和可接受步时。文中已有的四卡结果覆盖 3.072B 个表参数，可作为小规模对照。[四卡测试规模和耗时](SINKHORN_LOCAL_VALIDATION.md)
+当前更新流程与容量核算见[双列图解](SINKHORN_FUSED_IMPLEMENTATION.md)和[RFC](RFC_SINKHORN_MOMENTUM.md)。

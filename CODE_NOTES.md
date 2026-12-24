@@ -26,7 +26,7 @@
 
 论文中的 V4.1-Flash 采用 FP8 表和带 Sinkhorn 平衡的动量更新。此分支的四卡示例采用 BF16 表，Engram 使用只更新命中行的 Adam，主干配置为 AdamW。因而此次对比回答的是同一套 ActiveRowAdam 更新如何在昇腾上做得更快。[V4.1-Flash 报告，第 2.5 节](https://arxiv.org/html/2609.19969v1#S2.SS5) · [四卡示例](https://gitcode.com/wangqin01/FSDPTurbo/blob/082a22177e04d77dec789e2552137585151e2da0/examples/deepseek_v41/config_4p_A5.yaml)
 
-这里的“只更新命中行”是 ActiveRowAdam 的规则。[四种 SinkhornMomentum 方案](README.md#四种方案)都按含历史动量的方向在全表筛行，所以[本步未命中也可能过筛](SINKHORN_ACTIVITY.md#为什么过筛行比命中行多)。
+这里的“只更新命中行”是 ActiveRowAdam 的规则。[三种 SinkhornMomentum 方案](README.md#三种方案)都按含历史动量的方向在全表筛行，所以[本步未命中也可能过筛](SINKHORN_RFC_HANDOFF.md#命中行非零梯度行和过筛行)。
 
 ## 带教分支改了什么
 

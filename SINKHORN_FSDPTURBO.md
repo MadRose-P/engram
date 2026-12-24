@@ -1,6 +1,6 @@
 # FSDPTurbo 同事版的 SinkhornMomentum 与论文有什么区别
 
-本页的“同事版 FP8 全 DDR”把 W/G/M 都放在主机，区别于[四种方案](README.md#四种方案)中将 BF16 梯度预分配在设备上的两组卸载实验。下面的表对比算法配方，和评审实验的 A/B/C 代号无关。
+本页的“同事版 FP8 全 DDR”把 W/G/M 都放在主机，区别于[三种方案](README.md#三种方案)中在设备上预分配 BF16 梯度的双融合·卸载。下面的表对比算法配方，和评审实验的 A/B/C 代号无关。
 
 同事实现的动量、全表掩码和行列平衡遵循论文的四步结构。**FP8 影响的是用于计算的输入值和最终能存下的权重。跨卡列分母仍以 FP32 求和。** 通用入口 `sinkhorn_step_` 支持 FP32、BF16、单位 scale 的 E4M3FN；报告验收的专用入口 `SinkhornDDRWorkspace.step_` 接收页锁定主机内存中的 FP8 权重和梯度、FP32 动量，要求行宽 256、β = 0.9。以下以代码 `9b22bb4` 为准。[整表参考](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/reference.py) · [专用接口](https://gitcode.com/sparse/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/ops/engram_sinkhorn/ddr.py#L157) · [论文 Algorithm 1](https://arxiv.org/html/2609.19969v1#S2.SS5)
 

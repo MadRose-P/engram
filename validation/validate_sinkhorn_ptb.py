@@ -24,13 +24,11 @@ import torch.distributed as dist
 import torch_npu
 from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
-from benchmark_sinkhorn_offload_training import PHASES, profile_context, update_shard
-from compare_sinkhorn_tilelang_training import train_step
 from fsdp_turbo.models.deepseek.deepseek_v41.adapter import _build_deepseek_v41_model, initialize_deepseek_v41_model
 from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram import build_compressed_token_map
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 from fsdp_turbo.ops.registry import set_ops_backend_config
-from sinkhorn_tilelang_update import RECIPE, WEIGHT_STEP, WIDTH
+from sinkhorn_update import RECIPE, WEIGHT_STEP, WIDTH
 
 
 def digest(tensor):
@@ -135,6 +133,7 @@ class State:
         if mode == 'frozen':
             # Preserve lookup, backward and gradient collection. No W/M change.
             return None
+        from benchmark_sinkhorn_offload_training import update_shard
         mask = update_shard(self, mode, events=events, trace=trace, weight_step=weight_step,
                             reduction_probe=reduction_probe)
         label = torch.profiler.record_function('Engram/refresh_BF16_lookup') if trace else nullcontext()
@@ -319,6 +318,8 @@ def evaluate_initial_tables(model, states, initial, valid, device):
 
 
 def profile_updates(model, states, optimizer, train, mode, trace_dir, *, pipe=False):
+    from benchmark_sinkhorn_offload_training import PHASES, profile_context
+    from compare_sinkhorn_tilelang_training import train_step
     samples = []
     for ids, _ in train[-5:]:
         tables = []
@@ -350,6 +351,7 @@ def profile_updates(model, states, optimizer, train, mode, trace_dir, *, pipe=Fa
 
 
 def main():
+    from compare_sinkhorn_tilelang_training import train_step
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--ptb', type=Path, required=True)
     p.add_argument('--checkpoint', type=Path, required=True)

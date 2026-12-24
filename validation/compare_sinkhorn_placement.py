@@ -1,4 +1,8 @@
-"""Compare official HBM, fused HBM and fused host offload on identical two-table PTB steps."""
+"""PTB model assembly and the historical synchronous placement experiment.
+
+The current paired measurement is benchmark_sinkhorn_overlap.py, which imports
+only the common resident table, model assembly, gather and state signature.
+"""
 import argparse
 import gc
 import hashlib
@@ -20,12 +24,8 @@ if __name__ == "__main__":
 import torch
 import torch.distributed as dist
 import torch_npu
-import tilelang
 
-from benchmark_sinkhorn_offload_training import update_shard
-from compare_sinkhorn_tilelang_training import train_step
-from profile_sinkhorn_focus import profiler
-from sinkhorn_tilelang_update import RECIPE, WEIGHT_STEP, WIDTH
+from sinkhorn_update import RECIPE, WEIGHT_STEP, WIDTH
 from validate_sinkhorn_ptb import batches, build, corpus, digest
 
 CASES = {"official_hbm": "baseline", "fused_hbm": "fused_prepare_writeback",
@@ -134,6 +134,9 @@ def sample_device(device, step):
 
 
 def run_case(args, vocab, mesh, train, case, capture):
+    from benchmark_sinkhorn_offload_training import update_shard
+    from compare_sinkhorn_tilelang_training import train_step
+    from profile_sinkhorn_focus import profiler
     mode = CASES[case]
     host = case == "fused_ddr"
     model, states, opt = build_case(args, vocab, train[0][0].device, mesh, case)
@@ -197,6 +200,7 @@ def summarize(report):
 
 
 def main():
+    import tilelang
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ptb", type=Path, required=True)
     p.add_argument("--checkpoint", type=Path, required=True)

@@ -260,3 +260,77 @@ def get_momentum_norm_kernel(head_dim: int, beta: float, num_vec_cores: int):
                 T.copy(norms_ub[:count], norms[start:start + count])
 
     return momentum_norm
+
+
+@tilelang.jit
+def get_direction_update_kernel(head_dim: int, num_vec_cores: int):
+    """Adapter after the unchanged DeepSeek finalize: FP32 direction -> in-place FP8 W."""
+    assert head_dim == 256
+    num_rows = T.dynamic("num_rows")
+    tile_rows = 16
+
+    @T.prim_func
+    def apply_direction(
+        direction: T.Tensor[(num_rows, head_dim), T.float32],
+        weight: T.Tensor[(num_rows, head_dim), T.float8_e4m3fn],
+        negative_step: T.float32,
+    ):
+        with T.Kernel(num_vec_cores) as core_id:
+            direction_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
+            weight_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
+            result_ub = T.alloc_shared((tile_rows, head_dim), T.float8_e4m3fn)
+            T.annotate_buffer_versions({direction_ub: 2, weight_ub: 2, result_ub: 2})
+            for tile in T.Persistent([T.ceildiv(num_rows, tile_rows)], num_vec_cores,
+                                     core_id, group_size=1, num_stages=2):
+                start = tile * tile_rows
+                count = T.min(tile_rows, num_rows - start)
+                T.copy(direction[start:start + count, :], direction_ub[:count, :])
+                T.copy(weight[start:start + count, :], weight_ub[:count, :])
+                with T.SimdVF():
+                    for row in T.serial(count):
+                        updated = S.alloc_var(T.float32)
+                        for i in T.unroll(4, explicit=True):
+                            offset = i * 64
+                            updated = S.vcvt(S.vld(weight_ub[row, offset], dist='UNPK4_B8'), T.float32)
+                            S.vaxpy(updated, S.vld(direction_ub[row, offset]), negative_step)
+                            clamped = S.vmins(S.vmaxs(updated, -448.0), 448.0)
+                            S.vsts(result_ub[row, offset], S.vcvt(clamped, T.float8_e4m3fn), dist='PK4_B32')
+                T.copy(result_ub[:count, :], weight[start:start + count, :])
+
+    return apply_direction
+
+
+@tilelang.jit
+def get_direction_norm_kernel(head_dim: int, num_vec_cores: int):
+    """Use the same FP32 reduction tree as the fused prepare, including at the threshold."""
+    assert head_dim == 256
+    num_rows = T.dynamic("num_rows")
+    tile_rows = 16
+
+    @T.prim_func
+    def direction_norm(
+        direction: T.Tensor[(num_rows, head_dim), T.float32],
+        norms: T.Tensor[(num_rows,), T.float32],
+    ):
+        with T.Kernel(num_vec_cores) as core_id:
+            data = T.alloc_shared((tile_rows, head_dim), T.float32)
+            lengths = T.alloc_shared((tile_rows,), T.float32)
+            T.annotate_buffer_versions({data: 2, lengths: 2})
+            for tile in T.Persistent([T.ceildiv(num_rows, tile_rows)], num_vec_cores,
+                                     core_id, group_size=1, num_stages=2):
+                start = tile * tile_rows
+                count = T.min(tile_rows, num_rows - start)
+                T.copy(direction[start:start + count, :], data[:count, :])
+                with T.SimdVF():
+                    zero = S.vdup(0.0, T.float32)
+                    for row in T.serial(count):
+                        squares = S.alloc_local((4,), T.float32)
+                        for i in T.unroll(4, explicit=True):
+                            a = S.vld(data[row, i * 64])
+                            squares[i] = zero
+                            S.vmula(squares[i], a, a)
+                        sums = S.vadd(S.vadd(squares[0], squares[2]), S.vadd(squares[1], squares[3]))
+                        S.vsts(lengths[row], S.vsqrt(S.vcadd(sums)), dist='ONEPT_B32')
+                T.copy(lengths[:count], norms[start:start + count])
+
+    return direction_norm

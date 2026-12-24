@@ -26,6 +26,7 @@ import torch_npu
 import tilelang
 
 from benchmark_sinkhorn_tilelang import update
+from sinkhorn_update import refresh_lookup
 from sinkhorn_tilelang_update import RECIPE, WEIGHT_STEP, WIDTH, update_chunked
 
 
@@ -126,13 +127,6 @@ def measure_memory(args, mode, placement, w0, m0, g, fill, lookup, expected):
     dist.all_reduce(stats, op=dist.ReduceOp.MAX)
     return dict(zip(("before_bytes", "through_fill_peak_bytes", "peak_bytes", "reserved_peak_bytes"),
                     stats.T.tolist(), strict=True))
-
-
-def refresh_lookup(host_w, mask, lookup):
-    selected = mask.nonzero().flatten()
-    rows = host_w.index_select(0, selected).view(torch.float8_e4m3fn).float().to(torch.bfloat16)
-    lookup.index_copy_(0, selected, rows)
-    return selected.numel()
 
 
 def run_case(args, device, initial, order, hit, history, case_id):

@@ -1,4 +1,8 @@
-"""HBM-resident row-sharded Sinkhorn benchmark. Launch with torchrun on leased NPUs.
+"""Historical numerical oracle, not the review timing baseline.
+
+For the optimized official adapter see sinkhorn_update.update(backend="official")
+and benchmark_sinkhorn_backends.py. This oracle deliberately retains explicit
+masking and eager FP8 writeback for independent regression checks.
 
 Add the DeepSeek TileKernels checkout to PYTHONPATH. The four device kernels are
 used without changes. Threshold, HCCL collectives and FP8 writeback are caller code.
