@@ -23,6 +23,31 @@ def percentiles(samples):
     return [median(samples), sorted(samples)[math.ceil(.95 * len(samples)) - 1]]
 
 
+def timings(file, d, case, engine):
+    rows = list(zip(*(r[engine] for r in case["ranks"]), strict=True))
+    require(len(rows) == d["repeats"], file, "missing repeats")
+    for i, phase in enumerate(d["phases"]):
+        values = [max(rank[i] for rank in step) for step in rows]
+        require(percentiles(values) == case["summary"][engine][phase], file, engine, phase)
+
+
+def granularity(file, d, p):
+    keys = [f"{e}_{n}" for n in (1, 2, 4, 8, 16, 32) for e in ENGINES[1:]]
+    require(d["passed"] and d["world"] == p and d["order"] == keys and
+            (d["width"], d["rows_per_rank"], d["cores"], d["buffers"], d["rows_per_vf"],
+             d["warmup"], d["repeats"]) == (256, 3000320, 64, 4, 1, 5, 36), file, "schedule")
+    require(d["tail_r_norm_partial_diff"] == dict.fromkeys(keys, [0, 0, 0]), file, "partial batch")
+    for case, expected in zip(d["cases"], [("history", 1800, 225024), ("dense", 3000320, 3000320)], strict=True):
+        require((case["profile"], case["hit_rows_per_rank"], case["kept_rows_per_rank"]) == expected
+                and len(case["ranks"]) == p, file, "inputs")
+        checks = case["checks"]
+        require(checks["kept"] == expected[2] * p and checks["moved"] > 0 and
+                checks["weight_momentum_mask_diff"] == dict.fromkeys(keys, [0, 0, 0]), file, "update")
+        for key in keys:
+            timings(file, d, case, key)
+        print(file.stem, case["profile"], *(round(case["summary"][k]["balance"][0], 3) for k in keys))
+
+
 def operator(file, d, p):
     expected = {"sparse": (450, 450), "history": (450, 56256), "long_history": (450, 675072),
                 "busy": (675072, 675072), "dense": (750080, 750080)}
@@ -39,11 +64,7 @@ def operator(file, d, p):
             check = case["checks"][engine]
             require(check == case["checks"]["official"] and check["kept"] == kept * p and check["moved"]
                     and not any(check[k] for k in ("weight_diff_bytes", "momentum_diff", "mask_diff")), file, engine)
-            rows = list(zip(*(r[engine] for r in case["ranks"]), strict=True))
-            require(len(rows) == d["repeats"], file, "missing repeats")
-            for i, phase in enumerate(d["phases"]):
-                values = [max(rank[i] for rank in step) for step in rows]
-                require(percentiles(values) == case["summary"][engine][phase], file, engine, phase)
+            timings(file, d, case, engine)
         print(file.stem, case["profile"], case["rows_per_rank"],
               *(round(case["summary"][e]["device"][0], 3) for e in ENGINES))
 
@@ -84,6 +105,9 @@ def training(file, d, p):
 
 
 def main():
+    for p in (1, 2, 4):
+        file = ROOT / f"granularity{p}.json"
+        granularity(file, json.loads(file.read_text()), p)
     for prefix in ("", "block_"):
         for p in (1, 2, 4):
             for name, verify in (("operator", operator), ("ptb", training)):
@@ -113,7 +137,7 @@ def main():
             with z.open(engine + "/kernel_details.csv") as f:
                 names = [r["Name"] for r in csv.DictReader(io.TextIOWrapper(f))]
             require(all(any(sym in n for n in names) for sym in symbols), engine, "kernel trace")
-    print("PASS: 6 operator sweeps, 6 PTB runs, 3 writeback controls, 3 edge reports, 3 traces")
+    print("PASS: 3 transfer sweeps, 6 operator sweeps, 6 PTB runs, 3 writeback controls, 3 edge reports, 3 traces")
 
 
 if __name__ == "__main__":

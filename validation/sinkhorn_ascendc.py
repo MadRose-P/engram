@@ -34,6 +34,22 @@ def balance_rows():
     return library().sinkhornBalanceRows()
 
 
+@lru_cache(None)
+def _balance():
+    fn = library().launchBalance
+    fn.argtypes = [ct.c_int, ct.c_int, *([ct.c_void_p] * 7), ct.c_int]
+    fn.restype = ct.c_int
+    return fn
+
+
+def invoke_balance(transfer_rows, cores, grad, momentum, r, c, norms, partial):
+    stream = torch.npu.current_stream().npu_stream
+    pointers = [t.data_ptr() for t in (grad, momentum, r, c, norms, partial)]
+    rc = _balance()(transfer_rows, cores, stream, *pointers, grad.size(0))
+    if rc:
+        raise RuntimeError(f"Ascend C balance ({transfer_rows} rows) returned {rc}")
+
+
 def invoke(phase, cores, rows, *args, step=0.):
     if not 0 < cores <= 128:
         raise ValueError("Unsupported vector core count for the reduction buffer")

@@ -74,7 +74,7 @@ def check(initial):
     return checks
 
 
-def replay(initial, name):
+def replay(initial, name, *, transfer_rows=None):
     old_w, old_m, g = initial
     w, m = old_w.clone().view(torch.float8_e4m3fn), old_m.clone()
     events = [torch.npu.Event(enable_timing=True) for _ in range(4)]
@@ -86,7 +86,7 @@ def replay(initial, name):
     barriers()
     started = time.perf_counter_ns()
     mark()
-    mask = update(w, m, g, backend=name, phase_end=mark)
+    mask = update(w, m, g, backend=name, phase_end=mark, transfer_rows=transfer_rows)
     mark()
     torch.npu.synchronize()
     wall = (time.perf_counter_ns() - started) / 1.e6

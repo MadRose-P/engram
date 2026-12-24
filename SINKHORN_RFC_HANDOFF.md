@@ -79,6 +79,8 @@ A 的外部适配与 B/C 共用门槛、掩码、行列缩放初始化、通信�
 
 ## 单独看访存安排
 
+只改 G、新 M 每次搬入的行数，见[双融合的六档搬运对照](SINKHORN_FUSED_IMPLEMENTATION.md#一次搬-16-行是-16-行一起算吗)。两种后端共同选 16 行、四级缓冲、每行调用一次向量函数。下表是之前同时改变三项安排的实验，两组数据单独解读。
+
 **仅改变 Ascend C 中间五轮的搬运和缓冲组织**：仍每 256 行分配给一个核、行顺序和公式不变，把逐行搬入、四级缓冲改成每次搬入 16 行、双缓冲；在一个向量函数中处理一块，减少逐行搬运、同步和列累加器的片上存取。准备和写回仍每块 16 行。保留原 TileLang 作同场参照。
 
 | 四卡 | 主对照：逐行、四级缓冲 | 访存对照：16 行、双缓冲 |
@@ -117,6 +119,8 @@ export ENGRAM_ASCENDC_LIB="$OUT/row.so"
 
 ```bash
 P=4
+torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_granularity.py \
+  --output "$OUT/granularity$P.json"
 torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_backends.py \
   --output "$OUT/operator$P.json" --profile "$OUT/traces"
 torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_overlap.py \
