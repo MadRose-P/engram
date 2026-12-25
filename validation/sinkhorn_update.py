@@ -11,8 +11,11 @@ RECIPE = (0.95, 0.001, 1e-20, 11)
 WIDTH = 256
 WEIGHT_STEP = 0.001 * 0.18
 BACKENDS = ("official", "tilelang", "ascendc")
-# Report the fixed G/M copy size used by both fused kernels.
+# Fixed schedules, for benchmark reports only. The original flat fields describe balance.
 FUSED_TRANSFER_ROWS = 16
+FUSED_SCHEDULE = dict(fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=16,
+                      norms_per_vector=16, prepare_norms_per_vector=1, writeback_norms_per_vector=16,
+                      prepare_buffers=2, writeback_buffers=2)
 
 
 @torch.no_grad()

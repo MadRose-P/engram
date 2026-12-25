@@ -163,6 +163,7 @@ def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: 
             momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
             weight_ub = T.alloc_shared((tile_rows, head_dim), weight_dtype)
             result_ub = T.alloc_shared((tile_rows, head_dim), weight_dtype)
+            work = T.alloc_shared((lanes,), T.float32)
             rows_ub = T.alloc_shared((tile_rows,), T.float32)
             cols_ub = T.alloc_shared((head_dim,), T.float32)
             T.annotate_buffer_versions({
@@ -180,27 +181,38 @@ def get_writeback_kernel(head_dim: int, eps: float, beta: float, num_vec_cores: 
                 with T.SimdVF():
                     zero = S.vdup(0.0, T.float32)
                     numerator = S.vdup(alpha, T.float32)
+                    cols = S.alloc_local((4,), T.float32)
+                    for i in T.unroll(4, explicit=True):
+                        cols[i] = S.vld(cols_ub[i * lanes])
+                    S.vsts(work[0], zero)
                     for row in T.serial(count):
                         scale = S.vld(rows_ub[row], dist='BRC_B32')
                         base = S.alloc_var(T.float32)
-                        updated = S.alloc_var(T.float32)
-                        values = S.alloc_local((4,), T.float32)
                         squares = S.alloc_local((4,), T.float32)
                         for i in T.unroll(4, explicit=True):
                             offset = i * lanes
                             grad = S.vcvt(S.vld(grad_ub[row, offset], dist='UNPK_B16'), T.float32, part=0)
                             base = S.vmuls(grad, 1.0 - beta)
                             S.vaxpy(base, S.vld(momentum_ub[row, offset]), beta)
-                            values[i] = S.vmul(S.vmul(scale, base), S.vld(cols_ub[offset]))
+                            x = S.vmul(S.vmul(scale, base), cols[i])
+                            # Reuse the private M tile for X. M in HBM is read-only.
+                            S.vsts(momentum_ub[row, offset], x)
                             squares[i] = zero
-                            S.vmula(squares[i], values[i], values[i])
+                            S.vmula(squares[i], x, x)
                         # Same tree and operation order as the official 256-wide finalizer.
                         sums = S.vadd(S.vadd(squares[0], squares[2]), S.vadd(squares[1], squares[3]))
-                        norm = S.vsqrt(S.vcadd(sums))
-                        factor = S.vdupv(S.vdiv(numerator, S.vadds(norm, eps)))
+                        S.vsts(work[row], S.vcadd(sums), dist='ONEPT_B32')
+                    S.mem_bar('VST_VLD')
+                    # One independent factor per valid lane, including a short final tile.
+                    lengths = S.vsqrt(S.vld(work[0]))
+                    S.vsts(work[0], S.vdiv(numerator, S.vadds(lengths, eps)))
+                    S.mem_bar('VST_VLD')
+                    for row in T.serial(count):
+                        factor = S.vld(work[row], dist='BRC_B32')
+                        updated = S.alloc_var(T.float32)
                         for i in T.unroll(4, explicit=True):
                             offset = i * lanes
-                            direction = S.vmul(values[i], factor)
+                            direction = S.vmul(S.vld(momentum_ub[row, offset]), factor)
                             if master:
                                 updated = S.vld(weight_ub[row, offset])
                             else:

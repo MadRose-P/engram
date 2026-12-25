@@ -14,6 +14,20 @@
 
 [DeepSeek 公开接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py)中没有一个核接收 W。它们负责算方向，项目负责把方向变成新 W。左列的两处橙色适配也用 TileLang 编写，不能把左列等同于 DeepSeek 内部的训练器。
 
+### 谁在搬，谁在算？
+
+双融合的手写 Ascend C 用的是 **SIMD 向量编程**。TileLang 也用 `T.SimdVF()`。这里的 AIV 是向量核，SIMD 和 SIMT 是写计算的两种方式。以一个 AIV 上的一块为例：
+
+| 环节 | 谁负责 | 这块数据怎样处理 |
+|---|---|---|
+| 读入 | MTE2 搬运单元 | 从 HBM 连续搬入各张量的有效行，放在 UB |
+| 计算 | AIV 上的 SIMD 向量指令 | 一条 FP32 向量指令可以对 64 个数做同一运算；256 个数分四段。M、A 都是对应位置相乘、相加，不是两矩阵相乘 |
+| 写出 | MTE3 搬运单元 | 把 UB 里的输出写回 HBM。准备写新 M 和长度，最后写回只写新 W |
+
+标量指令负责块号、循环和同步。搬运和计算有分工，并不表示用了 SIMD/SIMT 混合编程。SIMT 是让很多线程各自按编号取数、判断和计算；相邻线程也可以访问相邻地址。索引跳跃或分支多时可以考虑它，实际速度要测。[Ascend C 混合编程指南](https://asc.gitcode.com/guide/programming_guide/advanced_programming/advanced_ai_core_programming_model/simd_simt_hybrid_programming/overview.html)
+
+**行号离散和数值稀疏是两件事。** 例如前向查第 7、900、12 行，要按行号跳着读。进入优化器时 G 已按行号排好，没有新梯度的行也可能有历史动量。即使一块只有第 7 行过筛，仍连续读取这块，用 r 把其余行的方向置零。这里没有按过筛行号跳着取数。
+
 ## 02–04　为什么少存一整张 A
 
 | 动作 | 官方核·不卸载 | 双融合·不卸载 |
@@ -27,6 +41,8 @@
 | 进入筛行时 | 每卡约 300 万个 FP32 长度 | 每卡约 300 万个 FP32 长度 |
 
 两边都把 256 个数的平方分为四段，先合并第 0、2 段和第 1、3 段，再相加、横向求和、开方。一个满块读入 8 KiB 的 G、16 KiB 的 M。除了写回 16 KiB 新 M，左边先写 16 KiB 的 A，再读回来算出 64 B 行长度；右边直接写这 64 B。**省的是整片 A 的存取，不是少算一次动量。**
+
+双融合准备核每块调用一次向量函数，在块内逐行算新 M、A 和行长度。每行内部已经并行处理 64 个数。试过交错展开 2 行、4 行，也试过集中给 16 行开方，实测都未提速，故保留这里的逐行处理。[逐项实测](HISTORY.md)
 
 [共用调用端](validation/sinkhorn_update.py)先把本卡长度相加，再做一次 AllReduce SUM：各卡各交一个 FP32 数，每卡拿到全表长度总和。除以全表行数、乘 0.001 得到统一门槛。每行用自己的长度与它比较，严格大于才保留。这个全局总和只用于筛行，五轮归一化都用各行自己的当前长度。
 
@@ -81,13 +97,18 @@
 |---|---|---|
 | 最终归一化读什么 | 官方 finalize 每次读 1 行 A、对应 r，每核读一次 c | 融合写回每块读 16 行 G、新 M、旧 W、对应 r，每核读一次 c |
 | 恢复当前行 | 用 A、r、c 恢复当前行 | 先重建 A，用 A、r、c 恢复当前行 |
+| 如何算最后的系数 | 每行单独开方、相除 | 每块最多 16 行一起开方、相除 |
 | 最终方向 D | 当前行乘以 16 ÷（当前行长度 + ε） | 当前行乘以 16 ÷（当前行长度 + ε） |
 | D 去哪里 | 写回 HBM；项目适配核每次读 16 行 D 和旧 W | 留在片上，直接用于更新 W |
 | 权重更新 | FP32 旧 W 减去 0.00018 × D | FP32 旧 W 减去 0.00018 × D |
 | 写回精度 | 限制到 [−448, 448]，转 FP8，覆盖旧 W | 限制到 [−448, 448]，转 FP8，覆盖旧 W |
 | 整片 FP32 权重工作副本 | 不分配 | 不分配 |
 
-16 是 √256，使普通非零方向行的均方根约为 1。0.00018 是本实验表学习率 0.001 乘修正系数 0.18。假设某个坐标的 D 是 12.8，旧 W 是 1：先减去 0.002304 得 0.997696，转回单位尺度 FP8 后又是 1。动量已更新，查到的权重却可能没变。[如何检测漏写](SINKHORN_PRECISION.md)
+**右列怎样一次算出 16 个系数？** 先逐行重建 A，得到当前行 X（A 乘本行 r，再乘各列 c）。X 暂存到 UB 里刚用完的 M 的位置，HBM 中的新 M 不被改写。把每行的平方和放入同一个向量的前 16 个位置，一起开方，再一起算 16 ÷（长度 + ε）。最后逐行取回 X 和对应系数，算出 D，再更新 W。尾块有几行就只读写几行。
+
+例如第 1 行长度为 2、第 2 行为 4，忽略 ε 后，系数分别为 8、4。两行**同时算系数，各用各的结果**。没有把两行的长度加起来，也没有同时展开 16 × 256 个数。中间五轮的分子是 1，最后写回的分子是 16。
+
+这里分子 16 是 √256，使普通非零方向行的均方根约为 1。0.00018 是本实验表学习率 0.001 乘修正系数 0.18。假设某个坐标的 D 是 12.8，旧 W 是 1：先减去 0.002304 得 0.997696，转回单位尺度 FP8 后又是 1。动量已更新，查到的权重却可能没变。[如何检测漏写](SINKHORN_PRECISION.md)
 
 **现在只比较两块大矩阵。** 左列要同时容纳初始方向 A 和最终方向 D，约 6.14 GB。右列两者都不保存。两边都在片上转换 W，不能再把省去 FP32 权重副本计为双融合独有收益。按每卡 300 万行，仅算写回阶段的大张量逻辑读写：
 
@@ -100,9 +121,9 @@
 
 | 位置 | 官方核·不卸载 | 双融合·不卸载 |
 |---|---|---|
-| 02–03 | [官方动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L307) | [TileLang 准备核](validation/sinkhorn_tilelang_recompute.py#L220) · [Ascend C 的 candidate 和 rowsVF](validation/sinkhorn_ascendc.asc#L63) |
+| 02–03 | [官方动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L319) | [TileLang 准备核](validation/sinkhorn_tilelang_recompute.py#L232) · [Ascend C 的 candidate 和 prepareVF](validation/sinkhorn_ascendc.asc#L61) |
 | 04、07 | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) |
-| 05–06 | [官方行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [TileLang 重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [Ascend C 计算](validation/sinkhorn_ascendc.asc#L232) · [搬运](validation/sinkhorn_ascendc.asc#L299) · [卡内归约](validation/sinkhorn_ascendc.asc#L219) |
-| 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L269) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L142) · [Ascend C 的 applyWeight](validation/sinkhorn_ascendc.asc#L77) |
+| 05–06 | [官方行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [TileLang 重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [Ascend C 计算](validation/sinkhorn_ascendc.asc#L267) · [搬运](validation/sinkhorn_ascendc.asc#L306) · [卡内归约](validation/sinkhorn_ascendc.asc#L254) |
+| 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L281) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L142) · [Ascend C 的 writebackVF](validation/sinkhorn_ascendc.asc#L144) · [applyWeight](validation/sinkhorn_ascendc.asc#L75) |
 
-[四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261225-parallel/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。
+[四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261225-ends/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。

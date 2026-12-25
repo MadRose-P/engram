@@ -17,7 +17,7 @@ import torch.distributed as dist
 import torch_npu
 
 from sinkhorn_ascendc import invoke
-from sinkhorn_update import BACKENDS, FUSED_TRANSFER_ROWS, RECIPE, WIDTH, update
+from sinkhorn_update import BACKENDS, FUSED_SCHEDULE, RECIPE, WIDTH, update
 
 
 def check_tail(device, cores):
@@ -129,8 +129,7 @@ def main():
         output = [None] * world
         dist.all_gather_object(output, check(device, group))
         if not dist.get_rank():
-            report = dict(cards=visible_devices(), fused_transfer_rows=FUSED_TRANSFER_ROWS,
-                          buffers=4, rows_per_vf=16, norms_per_vector=16,
+            report = dict(cards=visible_devices(), **FUSED_SCHEDULE,
                           tail_r_norm_partial_diff=tail,
                           checks=output[::2] if group else output[:1], passed=True)
             args.output.write_text(json.dumps(report, indent=2) + "\n")

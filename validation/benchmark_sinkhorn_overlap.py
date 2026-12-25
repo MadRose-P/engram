@@ -22,7 +22,7 @@ import torch.distributed as dist
 import torch_npu
 
 from compare_sinkhorn_placement import build_case, gather, signature
-from sinkhorn_update import FUSED_TRANSFER_ROWS, RECIPE, WEIGHT_STEP, update, refresh_lookup
+from sinkhorn_update import FUSED_SCHEDULE, RECIPE, WEIGHT_STEP, update, refresh_lookup
 from validate_sinkhorn_ptb import batches, corpus, digest
 
 CASES = (("official_hbm", "official"), ("fused_hbm", "tilelang"), ("fused_hbm", "ascendc"),
@@ -275,7 +275,7 @@ def main():
         vocab, splits = corpus(args.ptb)
         train = batches(splits["train"], args.batch, args.length, device, args.steps)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        report = dict(fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=16, norms_per_vector=16,
+        report = dict(**FUSED_SCHEDULE,
                       steps=args.steps, warmup=args.warmup, seed=args.seed, depth=6, layers=[1, 4],
                       chunk_rows=args.chunk_rows, weight_step=args.weight_step, recipe=RECIPE,
                       ranks=dist.get_world_size(), cards=visible_devices(), device=torch.npu.get_device_name(),
