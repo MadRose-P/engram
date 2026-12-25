@@ -98,6 +98,9 @@ class Pipeline:
             self.after_wait = stamp(self.compute)
         return update(w.view(torch.float8_e4m3fn), m, state.gradient, backend=self.backend, weight_step=step)
 
+    def load_block(self, device, incoming, block):
+        device[block].copy_(incoming[block], non_blocking=True)
+
     def exchange(self, mask):
         self.download.wait_stream(self.compute)
         self.parts = []
@@ -114,7 +117,7 @@ class Pipeline:
                 with torch.npu.stream(self.upload):
                     self.upload.wait_event(free)
                     write = stamp(self.upload)
-                    device[block].copy_(incoming[block], non_blocking=True)
+                    self.load_block(device, incoming, block)
                     self.ready = stamp(self.upload)
                 self.parts.append((read, free, write, self.ready))
 

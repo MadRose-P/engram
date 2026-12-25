@@ -127,7 +127,42 @@ def stage_sweep(name):
             print(name, profile, phase, {k: round(median(v), 3) for k, v in sample.items()})
 
 
+def mapped_reads():
+    root = ROOT.with_name("review-20261225-ddr")
+    for name, count in (("load1", 1), ("load2", 2), ("load4", 4), ("load4_split", 4)):
+        d = json.loads((root / f"{name}.json").read_text())
+        require(d["passed"] and len(d["ranks"]) == count and d["rows"] == 3000320 and
+                d["width"] == 256 and d["chunk"] == 131072 and d["repeats"] == 18, name)
+        for scope in ("load_m", "load_prepare", "exchange_prepare"):
+            keys = ["dma", "copy"] if scope == "load_m" else ["dma", "copy", "fused"]
+            for key in keys:
+                samples = [r["samples"][scope][key] for r in d["ranks"]]
+                times = [max(v) for v in zip(*samples, strict=True)]
+                require(len(times) == d["repeats"] and all(math.isfinite(t) and t > 0 for t in times)
+                        and median(times) == d["max_rank_median_ms"][scope][key], name, scope, key)
+    ref = None
+    for file, order in (("paired4", ["dma", "mapped"]), ("reverse4", ["mapped", "dma"])):
+        d = json.loads((root / f"{file}.json").read_text())
+        require(d["passed"] and [r["kind"] for r in d["runs"]] == order and
+                (d["warmup"], d["steps"], d["microbatches"], d["max_norm"]) == (6, 36, 2, 1.0), file)
+        for run in d["runs"]:
+            ranks = run["ranks"]
+            if ref is None:
+                ref = run
+            require(all(run[k] == ref[k] for k in ("losses", "norms", "final", "lookup", "control"))
+                    and len(run["norms"]) == len(run["losses"]) == 36 and max(run["norms"][6:]) > 1
+                    and len(ranks) == len(run["final"]) == 4, file, run["kind"], "clipped replay")
+            records = list(zip(*(r["records"][6:] for r in ranks), strict=True))
+            summary = run["summary"]
+            require(len(records) == 30 and max(r["elapsed_ms"] for r in ranks)/30 == summary["mean_ms"]
+                    and max(r["allocated"] for r in ranks)/1e9 == summary["allocated_gb"], file, "window")
+            for key in ("step_ms", "after_grad_ms", "swap_span_ms", "head_wait_ms", "tail_wait_ms"):
+                require(percentiles([max(r[key] for r in step) for step in records]) == summary[key], file, key)
+            print(file, run["kind"], round(summary["mean_ms"], 3), round(summary["swap_span_ms"][0], 3))
+
+
 def main():
+    mapped_reads()
     stage_sweep("sweep")
     stage_sweep("paired")
     for p in (1, 2, 4):
@@ -176,7 +211,7 @@ def main():
             if engine == "official":
                 require(all(any(sym in n for n in names) for sym in ("direction_norm_kernel", "finalize")),
                         engine, "official adapters")
-    print("PASS: stage sweep + paired replay, 3 operator sweeps, 3 PTB runs + 1 repeat, 3 writeback controls, 2 edge reports, 3 traces")
+    print("PASS: mapped reads + clipped PTB, stage sweep + paired replay, 3 operator sweeps, 3 PTB runs + 1 repeat, 3 writeback controls, 2 edge reports, 3 traces")
 
 
 if __name__ == "__main__":

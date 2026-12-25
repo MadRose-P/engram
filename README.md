@@ -32,7 +32,7 @@ B、C 的两种后端在中间五轮都每次搬入 16 行 G 和新 M，四级�
 
 1. [跟着第 7 行走完一次训练](SINKHORN_WALKTHROUGH.md)：从 Attention 到查表、反向、梯度归并、裁剪与动量。补充：[模型图解](ENGRAM_EXPLAINED.md)。
 2. [手算一张三行两列的表](SINKHORN_MOMENTUM.md#3-用一张三行两列的表走完一步) → [左右两列对照实现](SINKHORN_FUSED_IMPLEMENTATION.md)：分清官方核、项目适配和双融合。
-3. [1/2/4 卡、激活行和两种后端](SINKHORN_RFC_HANDOFF.md) · [为什么 FP8 可能没变](SINKHORN_PRECISION.md) · [跨步流水](SINKHORN_OVERLAP.md)。
+3. [1/2/4 卡、激活行和两种后端](SINKHORN_RFC_HANDOFF.md) · [为什么 FP8 可能没变](SINKHORN_PRECISION.md) · [跨步流水和 DDR 直读实验](SINKHORN_OVERLAP.md)。
 4. [讲稿和追问](SINKHORN_BRIEFING.md) → [RFC](RFC_SINKHORN_MOMENTUM.md)：准备评审。查旧口径见[版本记录](HISTORY.md)。
 
 ## 实现入口

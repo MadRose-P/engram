@@ -117,6 +117,8 @@ A 的外部适配与 B/C 共用门槛、掩码、行列缩放初始化、通信�
 - 六层训练在同卡数、同批次中，五次运行逐步全局平均 loss 和末步主干、各表 W/M/掩码的全量字节摘要一致。排空后，C 的两张 BF16 查表副本逐元素等于 FP8 权重的解码值。[两档步长、边界和独立加载测试](SINKHORN_PRECISION.md)。
 - [下载四卡 rank 0 的 MindStudio 包](validation/review-20261225-ends/mindstudio.zip)。三个目录分别有 `ascend_pytorch_profiler_0.db` 和 `kernel_details.csv`。打开 Stream 61，`official` 看任务 72965/72966（动量、行长度）、73061/73062（finalize、更新 W）；`tilelang` 看 73094/73189（融合准备、融合写回）；`ascendc` 看 73221/73316（Phase0、Phase2），中间搜索 `balanceRows`、`reduceColumns`。注意：三个 CSV 各有 7 条 `hcom_allReduce`。动量核前的一条是测试驱动的 `dist.barrier()`，表更新内是筛行 1 次、列平方和 5 次。采样独立于计时，每份采样的解析器均提示有 4 条不完整内存记录，峰值取框架单独测量。库通过 SQLite 完整性检查。
 
+[单独验证 DDR 映射搬运](SINKHORN_OVERLAP.md#映射-ddr把-t4-的搬入交给向量核)：两微批累积，使用主仓全局裁剪；与本页主表的训练窗口不同。
+
 ## 复现环境与命令
 
 单机 Ascend 950DT，CANN 9.2.1，PyTorch 2.10.0、torch_npu 2.10.0.post7、TileLang 0.1.16，[TileKernels 370fc7f](https://github.com/deepseek-ai/TileKernels/tree/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18)、[FSDPTurbo 9b22bb4](https://gitcode.com/sparse/FSDPTurbo/tree/9b22bb4e929ba85b53a7713181630e83a61058fa)。每进程绑 4 个 CPU 核。主机共享。部分任务同时运行在不同 NPU 上；卡号见各份记录的 `cards`。双卡边界和放大步长测试期间观察到同卡其他进程，这两项只判正确性，不计性能。每个卡数组内的五个组合依次运行。单卡对本地分片初始化做了适配。使用英文 PTB 和 DeepSeek-V4.1-Flash-1017 的两张表切片；初始化及输入摘要见 JSON。未执行真实全局裁剪、微批累积、溢出跳步和断点恢复。
