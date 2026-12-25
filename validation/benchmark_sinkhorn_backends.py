@@ -19,8 +19,7 @@ if __name__ == "__main__":
 import torch
 import torch.distributed as dist
 import torch_npu
-from sinkhorn_ascendc import balance_rows
-from sinkhorn_update import BACKENDS, RECIPE, WIDTH, update
+from sinkhorn_update import BACKENDS, FUSED_TRANSFER_ROWS, RECIPE, WIDTH, update
 
 BLOCK = 750080
 ROWS = BLOCK * 4
@@ -74,7 +73,7 @@ def check(initial):
     return checks
 
 
-def replay(initial, name, *, transfer_rows=None):
+def replay(initial, name):
     old_w, old_m, g = initial
     w, m = old_w.clone().view(torch.float8_e4m3fn), old_m.clone()
     events = [torch.npu.Event(enable_timing=True) for _ in range(4)]
@@ -86,7 +85,7 @@ def replay(initial, name, *, transfer_rows=None):
     barriers()
     started = time.perf_counter_ns()
     mark()
-    mask = update(w, m, g, backend=name, phase_end=mark, transfer_rows=transfer_rows)
+    mask = update(w, m, g, backend=name, phase_end=mark)
     mark()
     torch.npu.synchronize()
     wall = (time.perf_counter_ns() - started) / 1.e6
@@ -171,10 +170,12 @@ def main():
     torch.use_deterministic_algorithms(True, warn_only=True)
     dist.init_process_group("hccl", device_id=device)
     try:
+        barriers()
         p = dist.get_world_size()
         if p not in (1, 2, 4):
             raise ValueError("Use 1, 2 or 4 owners")
-        report = dict(cards=visible_devices(), ascendc_balance_rows=balance_rows(), world=p, device=torch.npu.get_device_name(), recipe=RECIPE,
+        report = dict(cards=visible_devices(), world=p, device=torch.npu.get_device_name(), recipe=RECIPE,
+                      fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=1,
                       width=WIDTH, warmup=args.warmup, repeats=args.repeats, phases=PHASES,
                       torch=str(torch.__version__), torch_npu=torch_npu.__version__, cases=[], passed=False)
         work = [(name, ROWS) for name in PROFILES]

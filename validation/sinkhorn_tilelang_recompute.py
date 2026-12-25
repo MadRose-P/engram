@@ -36,7 +36,6 @@ def get_recompute_step_kernel(
     eps: float,
     beta: float,
     num_vec_cores: int,
-    transfer_rows: int = 1,
 ):
     vec_size = 64
     num_accs = 4 if head_dim % 256 == 0 else 2
@@ -45,8 +44,7 @@ def get_recompute_step_kernel(
     num_chunks = head_dim // vec_size
     num_stages = 4
     batch_size = 256
-    if transfer_rows not in (1, 2, 4, 8, 16, 32):
-        raise ValueError("transfer_rows must be one of 1, 2, 4, 8, 16, 32")
+    tile_rows = 16
 
     @T.prim_func
     def recompute_step_kernel(
@@ -60,8 +58,8 @@ def get_recompute_step_kernel(
         with T.Kernel(num_vec_cores) as core_id:
             col_scale_ub = T.alloc_shared((head_dim,), T.float32)
             col_sumsq_ub = T.alloc_shared((head_dim,), T.float32)
-            grad_ub = T.alloc_shared((transfer_rows, head_dim), T.bfloat16)
-            momentum_ub = T.alloc_shared((transfer_rows, head_dim), T.float32)
+            grad_ub = T.alloc_shared((tile_rows, head_dim), T.bfloat16)
+            momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
             matrix_ub = T.alloc_shared((head_dim,), T.float32)
             row_stats_batch_ub = T.alloc_shared((2, batch_size), T.float32)
             T.annotate_buffer_versions(
@@ -82,9 +80,9 @@ def get_recompute_step_kernel(
                 row_start = batch_id * batch_size
                 batch_rows = T.min(batch_size, num_rows - row_start)
                 T.copy(row_scale[row_start : row_start + batch_rows], row_stats_batch_ub[0, :batch_rows])
-                for chunk_id in T.serial(T.ceildiv(batch_rows, transfer_rows)):
-                    first = chunk_id * transfer_rows
-                    count = T.min(transfer_rows, batch_rows - first)
+                for chunk_id in T.serial(T.ceildiv(batch_rows, tile_rows)):
+                    first = chunk_id * tile_rows
+                    count = T.min(tile_rows, batch_rows - first)
                     row = row_start + first
                     T.copy(gradient[row : row + count, :], grad_ub[:count, :])
                     T.copy(momentum[row : row + count, :], momentum_ub[:count, :])

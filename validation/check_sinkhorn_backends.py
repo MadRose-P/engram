@@ -15,9 +15,42 @@ if __name__ == "__main__":
 import torch
 import torch.distributed as dist
 import torch_npu
-from sinkhorn_ascendc import balance_rows
 
-from sinkhorn_update import BACKENDS, RECIPE, update
+from sinkhorn_ascendc import invoke
+from sinkhorn_update import BACKENDS, FUSED_TRANSFER_ROWS, RECIPE, WIDTH, update
+
+
+def check_tail(device, cores):
+    """A partial batch after all cores have visited four full batches; compare before FP8."""
+    from tile_kernels.engram import engram_sinkhorn_momentum_update, engram_sinkhorn_step
+    from sinkhorn_tilelang_recompute import get_recompute_step_kernel
+
+    beta, _, eps, _ = RECIPE
+    n = cores * 4 * 256 + 19 + dist.get_rank() * 2
+    rng = torch.Generator().manual_seed(921 + dist.get_rank())
+    g = torch.randn(n, WIDTH, generator=rng).bfloat16().to(device)
+    m = torch.randn(n, WIDTH, generator=rng).to(device)
+    r = torch.rand(n, generator=rng)
+    r[::7] = 0
+    r = r.to(device)
+    c = torch.rand(WIDTH, generator=rng).to(device)
+    a = engram_sinkhorn_momentum_update(g.flatten(), m.flatten(), beta).view_as(m)
+    expected = r.clone()
+    norms, parts = engram_sinkhorn_step(a, expected, c, eps)
+    checks = {}
+    for backend in ("tilelang", "ascendc"):
+        out = (r.clone(), torch.full_like(norms, float("nan")), torch.full_like(parts, float("nan")))
+        if backend == "tilelang":
+            step = get_recompute_step_kernel(WIDTH, eps, beta, cores)
+            step(g, m, out[0], c, out[1], out[2])
+        else:
+            invoke(1, cores, n, g, m, out[0], c, out[1], out[2], None)
+        diffs = torch.stack([(x != y).sum() for x, y in zip(out, (expected, norms, parts), strict=True)])
+        dist.all_reduce(diffs)
+        checks[backend] = diffs.tolist()
+        if any(checks[backend]):
+            raise AssertionError((backend, checks[backend]))
+    return checks
 
 
 def check(device, group):
@@ -85,6 +118,10 @@ def main():
     torch.npu.set_device(device)
     dist.init_process_group("hccl", device_id=device)
     try:
+        dist.barrier()
+        torch.npu.synchronize()
+        from tile_kernels.config import get_num_vec_cores
+        tail = check_tail(device, get_num_vec_cores())
         world = dist.get_world_size()
         group = None
         if world == 4:
@@ -92,8 +129,10 @@ def main():
         output = [None] * world
         dist.all_gather_object(output, check(device, group))
         if not dist.get_rank():
-            args.output.write_text(json.dumps(dict(cards=visible_devices(), ascendc_balance_rows=balance_rows(), checks=output[::2] if group else output[:1],
-                                                   passed=True), indent=2) + "\n")
+            report = dict(cards=visible_devices(), fused_transfer_rows=FUSED_TRANSFER_ROWS,
+                          buffers=4, rows_per_vf=1, tail_r_norm_partial_diff=tail,
+                          checks=output[::2] if group else output[:1], passed=True)
+            args.output.write_text(json.dumps(report, indent=2) + "\n")
     finally:
         dist.destroy_process_group()
 

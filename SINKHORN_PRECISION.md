@@ -12,9 +12,9 @@
 
 | 六层 PTB | 表步长 | T1 改变元素 | T4 改变元素 | 比较结果 |
 |---|---:|---:|---:|---|
-| [四卡 36 步](validation/review-20261224/ptb4.json) | 0.00018 | 0 | 0 | 五次运行一致 |
-| [四卡 5 步](validation/review-20261224/live4.json) | 0.00045 | 8,042 | 7,546 | 五次运行一致 |
-| [双卡 5 步，16 行搬运](validation/review-20261224/block_live2.json) | 0.00045 | 4,123 | 3,799 | 五次运行一致 |
+| [四卡 36 步](validation/review-20261225/ptb4.json) | 0.00018 | 0 | 0 | 五次运行一致 |
+| [四卡 5 步](validation/review-20261225/live4.json) | 0.00045 | 8,042 | 7,546 | 五次运行一致 |
+| [双卡 5 步](validation/review-20261225/live2.json) | 0.00045 | 4,123 | 3,799 | 五次运行一致 |
 
 每张表按所有卡求和，比较**末步与初始值**，不能断言中间从未变化。核对逐步平均 loss、末步主干和表 W/M/掩码的全量字节摘要。两种卸载后端还在排空后逐元素检查 BF16 查表副本。放大步长是为让漏写能够暴露，不是推荐配方，不用短诊断报性能。
 
@@ -22,8 +22,8 @@
 
 ## 两层数值核对
 
-1. [边界驱动](validation/check_sinkhorn_backends.py)用保留显式屏蔽、开启零列保护的旧调用端作数值参照，不参与计时。覆盖阈值附近、等于门槛、全零、零列、不等长尾块、空分片、饱和和所有有限 FP8 编码。分别见[双卡逐行](validation/review-20261224/edge2.json)、[双卡 16 行](validation/review-20261224/block_edge2.json)、[四卡拆成两组](validation/review-20261224/block_edge4.json)。W 字节、M 数值、掩码差异均为 0。
-2. [满尺寸单表](validation/review-20261224/operator4.json)直接对照新 A 和两种 B，按相同输入在计时外逐元素比较，五档活动率均通过。另有[独立 Ascend C 测试](validation/review-20261224/native_only.json)：去掉 TileKernels 的搜索路径，B、C 在单卡各跑 5 步，`tilelang_imported=false`；两张表有真实变化且两组一致。
+1. [边界驱动](validation/check_sinkhorn_backends.py)用保留显式屏蔽、开启零列保护的旧调用端作数值参照，不参与计时。覆盖阈值附近、等于门槛、全零、零列、不等长尾块、空分片、饱和和所有有限 FP8 编码。分别见[双卡](validation/review-20261225/edge2.json)、[四卡拆成两组](validation/review-20261225/edge4.json)。W 字节、M 数值、掩码差异均为 0。另让每个核先处理四个完整批次，再给最后一个批次留 19～25 行，检查不满 16 行的尾块；写回 FP8 前，r、行长度和各核列平方和均与官方核一致。
+2. [满尺寸单表](validation/review-20261225/operator4.json)直接对照新 A 和两种 B，按相同输入在计时外逐元素比较，五档活动率均通过。另有[独立 Ascend C 测试](validation/review-20261225/native_only.json)：去掉 TileKernels 的搜索路径，B、C 在单卡各跑 5 步，`tilelang_imported=false`；两张表有真实变化且两组一致。
 
 ## 仍需产品确认
 

@@ -11,13 +11,13 @@ RECIPE = (0.95, 0.001, 1e-20, 11)
 WIDTH = 256
 WEIGHT_STEP = 0.001 * 0.18
 BACKENDS = ("official", "tilelang", "ascendc")
-TRANSFER_ROWS = (1, 2, 4, 8, 16, 32)
+# Report the fixed G/M copy size used by both fused kernels.
+FUSED_TRANSFER_ROWS = 16
 
 
 @torch.no_grad()
 def update(weight, momentum, grad, *, backend, group=None, global_rows=None,
-           weight_step=WEIGHT_STEP, tau=RECIPE[1], phase_end=None, before_write=None,
-           transfer_rows=None):
+           weight_step=WEIGHT_STEP, tau=RECIPE[1], phase_end=None, before_write=None):
     rows = weight.size(0)
     if (backend not in BACKENDS or weight.shape != (rows, WIDTH) or
             momentum.shape != weight.shape or grad.shape != weight.shape or
@@ -37,10 +37,8 @@ def update(weight, momentum, grad, *, backend, group=None, global_rows=None,
     beta, _, eps, k = RECIPE
     official = backend == "official"
     native = backend == "ascendc"
-    if transfer_rows is not None and (official or transfer_rows not in TRANSFER_ROWS):
-        raise ValueError(f"Only fused backends support transfer_rows: {TRANSFER_ROWS}")
     if native:
-        from sinkhorn_ascendc import invoke, invoke_balance
+        from sinkhorn_ascendc import invoke
         cores = torch.npu.get_device_properties(weight.device).cube_core_num * 2
     else:
         from tile_kernels.config import get_num_vec_cores
@@ -71,15 +69,12 @@ def update(weight, momentum, grad, *, backend, group=None, global_rows=None,
         norms = torch.empty_like(r)
         partial = c.new_empty((cores, WIDTH))
         if not native:
-            step = kernels.get_recompute_step_kernel(WIDTH, eps, beta, cores, transfer_rows or 1)
+            step = kernels.get_recompute_step_kernel(WIDTH, eps, beta, cores)
     for _ in range(k // 2):
         if not rows:
             sums.zero_()
         elif native:
-            if transfer_rows is None:
-                invoke(1, cores, rows, grad, momentum, r, c, norms, partial, None)
-            else:
-                invoke_balance(transfer_rows, cores, grad, momentum, r, c, norms, partial)
+            invoke(1, cores, rows, grad, momentum, r, c, norms, partial, None)
             invoke(3, cores, rows, None, None, None, sums, None, partial, None)
         else:
             if official:

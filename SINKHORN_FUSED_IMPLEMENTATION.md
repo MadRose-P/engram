@@ -28,7 +28,7 @@
 
 两边都把 256 个数的平方分为四段，先合并第 0、2 段和第 1、3 段，再相加、横向求和、开方。一个满块读入 8 KiB 的 G、16 KiB 的 M。除了写回 16 KiB 新 M，左边先写 16 KiB 的 A，再读回来算出 64 B 行长度；右边直接写这 64 B。**省的是整片 A 的存取，不是少算一次动量。**
 
-[共用调用端](validation/sinkhorn_update.py)先把本卡长度相加，再做一次 AllReduce SUM：各卡各交一个 FP32 数，每卡拿到全表长度总和。除以全表行数、乘 0.001 得到统一门槛。每行用自己的长度与它比较，严格大于才保留。长度向量这时才用完。
+[共用调用端](validation/sinkhorn_update.py)先把本卡长度相加，再做一次 AllReduce SUM：各卡各交一个 FP32 数，每卡拿到全表长度总和。除以全表行数、乘 0.001 得到统一门槛。每行用自己的长度与它比较，严格大于才保留。这个全局总和只用于筛行，五轮归一化都用各行自己的当前长度。
 
 - **r：每行一个数。** 先用 1 表示通过，0 表示屏蔽。两边都不再额外扫一遍 A 给未过筛行写零。有限输入下，那行乘 0 后不贡献列平方和，后面再乘缩放因子仍是 0。该行的 M 已更新。
 - **c：每列一个数。** 一共 256 个 FP32，初始全是 1。r 和 c 是本次优化的临时数据，下一训练步重新建立。
@@ -48,8 +48,7 @@
 
 | 每轮动作 | 官方核·不卸载 | 双融合·不卸载 |
 |---|---|---|
-| 调度与搬入（主对照） | 每批分配 256 行，矩阵逐行搬入，四级缓冲 | 每批分配 256 行，矩阵逐行搬入，四级缓冲 |
-| 调度与搬入（本轮选型） | 每批分配 256 行，逐行搬入 A，四级缓冲 | 每批分配 256 行，每次各搬 16 行 G 和新 M，四级缓冲 |
+| 调度与搬入 | 每批分配 256 行，逐行搬入 A，四级缓冲 | 每批分配 256 行，每次各搬 16 行 G 和新 M，四级缓冲 |
 | 获取一行 A | 读 1 KiB 的 FP32 A | 读 512 B 的 G 和 1 KiB 的新 M，片上重建 A |
 | 按行更新 r | 计算当前行长度，旧 r ÷（行长度 + ε） | 计算当前行长度，旧 r ÷（行长度 + ε） |
 | 统计列 | 归一化后的行逐元素平方，累加到本核 256 个数 | 归一化后的行逐元素平方，累加到本核 256 个数 |
@@ -58,34 +57,17 @@
 
 比如两张卡对某列的平方和贡献分别是 9、16，全表列长度就是 √(9+16) = 5。每卡都把这一列原来的 c 除以 5。**列归一化靠改变 c 生效，既不用交换完整的列，也不再写出整个归一化矩阵。** 下一轮用更新后的 c 恢复当前行。这种保存 r、c 的设计来自官方核。我们的变化是每轮重建 A，不再从 HBM 读 A。
 
-一轮只做一次向量求和，五轮共五次。加上筛行的一次，四卡时每卡每表的逻辑输入是 4 + 5 × 1,024 = 5,124 B。两张表共 12 次。这不是链路实测字节数，也不包含查表、反向或训练器的同步。
+每行的 256 个数都在本卡，算行长度、更新 r 不用跨卡。每列的数分在各卡；行归一化会改变每列的平方和，所以每轮要用当前值重新做一次向量 AllReduce，五轮共五次。加上筛行的一次，四卡时每卡每表的逻辑输入是 4 + 5 × 1,024 = 5,124 B。两张表共 12 次。这不是链路实测字节数，也不包含查表、反向或训练器的同步。
 
 ### 一次搬 16 行，是 16 行一起算吗？
 
-**两种语言都能多行搬。本轮为双融合选 16 行，核内仍然逐行算。** 向量核是卡上负责成批计算的单元。这里有三个容易混淆的数字：
+**双融合的 TileLang 和 Ascend C 都是每次搬 16 行，核内逐行算。** 向量核是卡上负责成批计算的单元。这里有三个容易混淆的数字：
 
 1. **256 行是分工。** 这张卡用了 64 个向量核。第一个核从第 1～256 行开始，第二个核从第 257～512 行开始。不同核可以同时算不同的行。
-2. **16 行是搬运。** 第一个核先把第 1～16 行的 G 和新 M 分别搬进 UB，再处理第 17～32 行，依此类推。一个满批原来要发出 256 次读 G 和 256 次读 M，现在各 16 次。读的总字节数不变，减少的是发起搬运和等待数据就绪的次数。四级缓冲指轮换使用四套空间，让搬运和计算有机会重叠。
-3. **4 × 64 是行内计算。** 一行 256 个数，分成 4 段，每段用一条向量运算处理 64 个 FP32 数。四段共同算出这行的长度，更新这行的 r，再把这行对 256 列的贡献累加起来。一个核在本次实验里对 16 行依次做这件事。不能把 4 段理解成整张卡只有 4 路并行。
+2. **16 行是搬运。** 第一个核先把第 1～16 行的 G 和新 M 分别搬进 UB，再处理第 17～32 行，依此类推。一个满批如果逐行搬，需要 256 次读 G 和 256 次读 M；每次搬 16 行，各只需 16 次。读的总字节数不变，减少的是发起搬运和等待数据就绪的次数。四级缓冲指轮换使用四套空间，让搬运和计算有机会重叠。
+3. **4 × 64 是行内计算。** 一行 256 个数，分成 4 段，每段用一条向量运算处理 64 个 FP32 数。四段共同算出这行的长度，更新这行的 r，再把这行对 256 列的贡献累加起来。同一个核依次处理块内 16 行，每行调用一次向量函数。不能把 4 段理解成整张卡只有 4 路并行。
 
-同一个核也可以交错算多行，例如在等待第 1 行开方时，先算第 2 行的平方。每行要单独保留中间值，列平方和还要按原顺序累加。这会改变计算安排，本次没有测它。
-
-**四卡单表，五轮合计耗时（ms，中位数，含五次跨卡求和）。** 每卡 3,000,320 行 × 256。稠密指本步 G 非零和过筛都是 100%；有历史动量指本步 G 非零约 0.06%、过筛 7.5%。只改变 G 和新 M 的搬入行数；每核仍按 256 行分工，用四级缓冲，每行调用一次向量函数。
-
-| 每次搬入行数 | TileLang 稠密 | TileLang 有历史动量 | Ascend C 稠密 | Ascend C 有历史动量 |
-|---:|---:|---:|---:|---:|
-| 1 | 33.57 | 33.57 | 32.78 | 32.77 |
-| 2 | 27.01 | 27.01 | 24.34 | 24.34 |
-| 4 | 26.99 | 27.00 | 23.27 | 23.27 |
-| 8 | 26.99 | 27.00 | 22.84 | 22.85 |
-| **16** | **26.99** | **27.00** | **22.63** | **22.63** |
-| 32 | 26.99 | 27.00 | 22.52 | 22.53 |
-
-**为什么共同选 16 行？** TileLang 从 2 行起已接近平台，Ascend C 在 32 行最快，但从 16 增到 32 只再省约 0.10 ms。仅 G 和新 M 的四套缓冲，每核就要从 96 KiB 增到 192 KiB。16 行便于两边保持一致，也给后续计算留出更多 UB。四卡稠密时，算上准备和写回，单表全段 TileLang 从 39.23 降到 32.65 ms，Ascend C 从 38.77 降到 28.62 ms。这里没有重测六层双表训练整步。
-
-**与先前的 12.06 ms 有何区别？** [先前的 Ascend C 实验](SINKHORN_RFC_HANDOFF.md#单独看访存安排)也搬 16 行，但用双缓冲，一个向量函数循环算 16 行，列累加值可以一直放在寄存器里。本次的 22.63 ms 只改了搬运粒度。两者都逐行算，不能把 12.06 ms 全归功于多行搬运。
-
-[复测脚本](validation/benchmark_sinkhorn_granularity.py)每档预热 5 次、轮换顺序计时 36 次，每次取最慢卡，再求中位数。对照官方核，整表 W 字节、M 数值和筛选结果均一致；另用不满块的输入核对 r、行长度和各核列平方和，差异也为零。[单卡](validation/review-20261224/granularity1.json) · [两卡](validation/review-20261224/granularity2.json) · [四卡](validation/review-20261224/granularity4.json)。在共用调用端显式传 `transfer_rows=16` 即可使用本轮选型；省略参数仍复现原主对照（Ascend C 使用原编译选项）。准备与写回始终按 16 行搬入。
+**为什么选 16 行？** 每行 G 占 512 B，新 M 占 1 KiB。一次搬入 16 行，两者合计 24 KiB，四套缓冲合计 96 KiB。继续增加到 32 行需要 192 KiB，实测收益已很小。16 行是两种实现共用的折中点。[选型记录](HISTORY.md) · [当前单表与双表实测](SINKHORN_RFC_HANDOFF.md)
 
 ## 08–09　为什么新基线是两个核而非五个任务
 
@@ -114,9 +96,9 @@
 
 | 位置 | 官方核·不卸载 | 双融合·不卸载 |
 |---|---|---|
-| 02–03 | [官方动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L311) | [TileLang 准备核](validation/sinkhorn_tilelang_recompute.py#L224) · [Ascend C 的 candidate 和 rowsVF](validation/sinkhorn_ascendc.asc#L62) |
+| 02–03 | [官方动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L309) | [TileLang 准备核](validation/sinkhorn_tilelang_recompute.py#L222) · [Ascend C 的 candidate 和 rowsVF](validation/sinkhorn_ascendc.asc#L62) |
 | 04、07 | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) |
-| 05–06 | [官方行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [TileLang 重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [Ascend C 行核](validation/sinkhorn_ascendc.asc#L263) · [卡内归约](validation/sinkhorn_ascendc.asc#L242) |
-| 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L273) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L146) · [Ascend C 的 applyWeight](validation/sinkhorn_ascendc.asc#L76) |
+| 05–06 | [官方行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [TileLang 重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [Ascend C 行核](validation/sinkhorn_ascendc.asc#L248) · [卡内归约](validation/sinkhorn_ascendc.asc#L229) |
+| 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L271) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L144) · [Ascend C 的 applyWeight](validation/sinkhorn_ascendc.asc#L76) |
 
-[四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261224/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。
+[四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261225/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。
