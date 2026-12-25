@@ -7,7 +7,7 @@ import math
 from statistics import median
 import zipfile
 
-ROOT = Path(__file__).with_name("review-20261225")
+ROOT = Path(__file__).with_name("review-20261225-parallel")
 ENGINES = ("official", "tilelang", "ascendc")
 PLACEMENTS = {("official_hbm", "official"), ("fused_hbm", "tilelang"), ("fused_hbm", "ascendc"),
               ("fused_ddr", "tilelang"), ("fused_ddr", "ascendc")}
@@ -34,8 +34,9 @@ def timings(file, d, case, engine):
 
 def load(file):
     d = json.loads(file.read_text())
-    require(d["passed"] and (d["fused_transfer_rows"], d["buffers"], d["rows_per_vf"]) == (16, 4, 1),
-            file, "expected fused 16-row copies, four slots, one row per VF")
+    schedule = (d["fused_transfer_rows"], d["buffers"], d["rows_per_vf"], d["norms_per_vector"])
+    require(d["passed"] and schedule == (16, 4, 16, 16),
+            file, "expected 16-row copies, four slots and packed row norms")
     return d
 
 
@@ -100,7 +101,27 @@ def training(file, d, p):
     require(all(x == lookups[0] for x in lookups) and all(lookups[0]), file, "lookup")
 
 
+def interleave():
+    d = json.loads((ROOT / "interleave.json").read_text())
+    keys = ["oldtl", "asc0", "tile1", "asc1", "tile2", "asc2", "tile4", "asc4",
+            "pairs", "asc20", "packed", "asc16"]
+    require(d["passed"] and d["keys"] == keys and d["transfer"] == 16 and d["buffers"] == 4
+            and d["warmup"] == 5 and d["rows_per_rank"] == 3000320, "interleave settings")
+    for case, profile in zip(d["cases"], ("dense", "history"), strict=True):
+        require(case["profile"] == profile and case["repeats"] == 48, profile, "sweep")
+        ref = case["checks"]["oldtl"]
+        for key in keys:
+            require(case["checks"][key] == ref and ref[:3] == [0, 0, 0] and ref[3] > 0
+                    and case["tail"][key] == [[0, 0, 0]] * 10, profile, key, "outputs")
+            samples = case["samples"][key]
+            require(len(samples) == case["repeats"] and all(len(r) == 5 and
+                    all(math.isfinite(t) and t > 0 for t in r) for r in samples), profile, key, "samples")
+        print(profile, "five rounds, P50 ms", {key: round(median(r[1] for r in case["samples"][key]), 3)
+                                               for key in keys})
+
+
 def main():
+    interleave()
     for p in (1, 2, 4):
         for name, verify in (("operator", operator), ("ptb", training)):
             file = ROOT / f"{name}{p}.json"
@@ -108,15 +129,19 @@ def main():
     for key, p in (("live4", 4), ("live2", 2), ("native_only", 1)):
         file = ROOT / f"{key}.json"
         training(file, load(file), p)
-    # A separate run with same-card activity is diagnostic only; never pool its timings.
-    shared = ROOT / "ptb4_shared.json"
-    if shared.exists():
-        d = load(shared)
-        training(shared, d, 4)
-        main_run = load(ROOT / "ptb4.json")
-        for x, y in zip(d["runs"], main_run["runs"], strict=True):
+    sweep = ROOT / "operator4_repeat.json"
+    again = load(sweep)
+    operator(sweep, again, 4)
+    for a, b in zip(load(ROOT / "operator4.json")["cases"], again["cases"], strict=True):
+        require(a["checks"] == b["checks"], sweep, "repeatability")
+    for key, world in (("ptb2_repeat", 2), ("ptb4_second", 4), ("ptb4_third", 4)):
+        repeat = ROOT / f"{key}.json"
+        extra = load(repeat)
+        training(repeat, extra, world)
+        original = load(ROOT / f"ptb{world}.json")
+        for x, y in zip(extra["runs"], original["runs"], strict=True):
             require((x["case"], x["backend"]) == (y["case"], y["backend"]) and
-                    x["losses"] == y["losses"] and x["final"] == y["final"], shared, "repeatability")
+                    x["losses"] == y["losses"] and x["final"] == y["final"], repeat, "repeatability")
     cases = {"dense", "threshold", "equal", "saturation", "zero_columns", "all_zero", "empty_owner"}
     for key in ("edge2", "edge4"):
         d = load(ROOT / f"{key}.json")
@@ -148,7 +173,7 @@ def main():
             if engine == "official":
                 require(all(any(sym in n for n in names) for sym in ("direction_norm_kernel", "finalize")),
                         engine, "official adapters")
-    print("PASS: 3 operator sweeps, 3 PTB runs, 3 writeback controls, 2 edge reports, 3 traces")
+    print("PASS: packed-norm sweep, 3 operator sweeps + 1 repeat, 3 PTB runs + 3 repeats, 3 writeback controls, 2 edge reports, 3 traces")
 
 
 if __name__ == "__main__":

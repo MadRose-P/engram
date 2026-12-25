@@ -175,7 +175,7 @@ def main():
         if p not in (1, 2, 4):
             raise ValueError("Use 1, 2 or 4 owners")
         report = dict(cards=visible_devices(), world=p, device=torch.npu.get_device_name(), recipe=RECIPE,
-                      fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=1,
+                      fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=16, norms_per_vector=16,
                       width=WIDTH, warmup=args.warmup, repeats=args.repeats, phases=PHASES,
                       torch=str(torch.__version__), torch_npu=torch_npu.__version__, cases=[], passed=False)
         work = [(name, ROWS) for name in PROFILES]

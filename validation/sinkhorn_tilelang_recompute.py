@@ -37,11 +37,8 @@ def get_recompute_step_kernel(
     beta: float,
     num_vec_cores: int,
 ):
-    vec_size = 64
-    num_accs = 4 if head_dim % 256 == 0 else 2
-    assert head_dim % (vec_size * num_accs) == 0
+    assert head_dim == 256
     num_rows = T.dynamic('num_rows')
-    num_chunks = head_dim // vec_size
     num_stages = 4
     batch_size = 256
     tile_rows = 16
@@ -60,13 +57,12 @@ def get_recompute_step_kernel(
             col_sumsq_ub = T.alloc_shared((head_dim,), T.float32)
             grad_ub = T.alloc_shared((tile_rows, head_dim), T.bfloat16)
             momentum_ub = T.alloc_shared((tile_rows, head_dim), T.float32)
-            matrix_ub = T.alloc_shared((head_dim,), T.float32)
+            work = T.alloc_shared((128,), T.float32)
             row_stats_batch_ub = T.alloc_shared((2, batch_size), T.float32)
             T.annotate_buffer_versions(
                 {
                     grad_ub: num_stages,
                     momentum_ub: num_stages,
-                    matrix_ub: num_stages,
                     row_stats_batch_ub: num_stages,
                 }
             )
@@ -87,49 +83,51 @@ def get_recompute_step_kernel(
                     T.copy(gradient[row : row + count, :], grad_ub[:count, :])
                     T.copy(momentum[row : row + count, :], momentum_ub[:count, :])
 
-                    for inner in T.serial(count):
-                        output_slot = first + inner
-                        with T.SimdVF():
-                            zero = S.vdup(0.0, T.float32)
-                            one = S.vdup(1.0, T.float32)
-                            accum = S.alloc_local((num_accs,), T.float32)
-                            for acc_id in T.unroll(num_accs, explicit=True):
-                                accum[acc_id] = zero
-
-                            scale = S.vld(row_stats_batch_ub[0, output_slot], dist='BRC_B32')
+                    with T.SimdVF():
+                        zero = S.vdup(0.0, T.float32)
+                        cols = S.alloc_local((4,), T.float32)
+                        for k in T.unroll(4, explicit=True):
+                            cols[k] = S.vld(col_scale_ub[k * 64])
+                        # Stage one square sum per row. Pad the unused lanes, not GM.
+                        S.vsts(work[0], zero)
+                        for j in T.serial(count):
+                            scale = S.vld(row_stats_batch_ub[0, first + j], dist='BRC_B32')
+                            squares = S.alloc_local((4,), T.float32)
                             direction = S.alloc_var(T.float32)
-                            for chunk_group in T.serial(num_chunks // num_accs):
-                                for acc_id in T.unroll(num_accs, explicit=True):
-                                    chunk = chunk_group * num_accs + acc_id
-                                    offset = chunk * vec_size
-                                    grad = S.vcvt(S.vld(grad_ub[inner, offset], dist='UNPK_B16'), T.float32, part=0)
-                                    direction = S.vmuls(grad, 1.0 - beta)
-                                    S.vaxpy(direction, S.vld(momentum_ub[inner, offset]), beta)
-                                    base = S.vmul(S.vmul(scale, direction), S.vld(col_scale_ub[offset]))
-                                    S.vmula(accum[acc_id], base, base)
-                                    S.vsts(matrix_ub[offset], base)
-
-                            if num_accs == 4:
-                                for acc_id in T.unroll(2, explicit=True):
-                                    accum[acc_id] = S.vadd(accum[acc_id], accum[acc_id + 2])
-                            accum[0] = S.vadd(accum[0], accum[1])
-
-                            norm = S.vsqrt(S.vcadd(accum[0]))
-                            inv_norm = S.vdiv(one, S.vadds(norm, eps))
-                            normalized_scale = S.vmul(scale, inv_norm)
-                            inv_norm_vec = S.vdupv(inv_norm)
-                            S.vsts(row_stats_batch_ub[1, output_slot], norm, dist='ONEPT_B32')
-                            S.vsts(row_stats_batch_ub[0, output_slot], normalized_scale, dist='ONEPT_B32')
-
-                            S.mem_bar('VST_VLD')
-                            col_acc = S.alloc_var(T.float32)
-                            normalized_base = S.alloc_var(T.float32)
-                            for chunk in T.serial(num_chunks):
-                                offset = chunk * vec_size
-                                col_acc = S.vld(col_sumsq_ub[offset])
-                                normalized_base = S.vmul(S.vld(matrix_ub[offset]), inv_norm_vec)
-                                S.vmula(col_acc, normalized_base, normalized_base)
-                                S.vsts(col_sumsq_ub[offset], col_acc)
+                            for k in T.unroll(4, explicit=True):
+                                offset = k * 64
+                                g = S.vcvt(S.vld(grad_ub[j, offset], dist='UNPK_B16'), T.float32, part=0)
+                                direction = S.vmuls(g, 1.0 - beta)
+                                S.vaxpy(direction, S.vld(momentum_ub[j, offset]), beta)
+                                x = S.vmul(S.vmul(scale, direction), cols[k])
+                                squares[k] = zero
+                                S.vmula(squares[k], x, x)
+                                # The original M is still in HBM. Its private UB copy is dead.
+                                S.vsts(momentum_ub[j, offset], x)
+                            total = S.vadd(S.vadd(squares[0], squares[2]), S.vadd(squares[1], squares[3]))
+                            S.vsts(work[j], S.vcadd(total), dist='ONEPT_B32')
+                        S.mem_bar('VST_VLD')
+                        # A single vector computes the lengths and factors for up to 16 rows.
+                        lengths = S.vsqrt(S.vld(work[0]))
+                        factors = S.vdiv(S.vdup(1.0, T.float32), S.vadds(lengths, eps))
+                        S.vsts(work[0], lengths)
+                        S.vsts(work[64], factors)
+                        S.mem_bar('VST_VLD')
+                        # Keep the official row order for FP32 column accumulation.
+                        acc = S.alloc_local((4,), T.float32)
+                        for k in T.unroll(4, explicit=True):
+                            acc[k] = S.vld(col_sumsq_ub[k * 64])
+                        for j in T.serial(count):
+                            old = S.vld(row_stats_batch_ub[0, first + j], dist='BRC_B32')
+                            length = S.vld(work[j], dist='BRC_B32')
+                            factor = S.vld(work[64 + j], dist='BRC_B32')
+                            S.vsts(row_stats_batch_ub[1, first + j], length, dist='ONEPT_B32')
+                            S.vsts(row_stats_batch_ub[0, first + j], S.vmul(old, factor), dist='ONEPT_B32')
+                            for k in T.unroll(4, explicit=True):
+                                y = S.vmul(S.vld(momentum_ub[j, k * 64]), factor)
+                                S.vmula(acc[k], y, y)
+                        for k in T.unroll(4, explicit=True):
+                            S.vsts(col_sumsq_ub[k * 64], acc[k])
 
                 T.copy(row_stats_batch_ub[1, :batch_rows], row_norm[row_start : row_start + batch_rows])
                 T.copy(row_stats_batch_ub[0, :batch_rows], row_scale[row_start : row_start + batch_rows])

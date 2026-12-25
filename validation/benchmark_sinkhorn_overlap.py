@@ -275,7 +275,7 @@ def main():
         vocab, splits = corpus(args.ptb)
         train = batches(splits["train"], args.batch, args.length, device, args.steps)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        report = dict(fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=1,
+        report = dict(fused_transfer_rows=FUSED_TRANSFER_ROWS, buffers=4, rows_per_vf=16, norms_per_vector=16,
                       steps=args.steps, warmup=args.warmup, seed=args.seed, depth=6, layers=[1, 4],
                       chunk_rows=args.chunk_rows, weight_step=args.weight_step, recipe=RECIPE,
                       ranks=dist.get_world_size(), cards=visible_devices(), device=torch.npu.get_device_name(),
