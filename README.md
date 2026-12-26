@@ -4,6 +4,8 @@
 
 [**双列流程图和逐步讲解**](SINKHORN_FUSED_IMPLEMENTATION.md) · [**专家交流讲稿**](SINKHORN_BRIEFING.md) · [评审 RFC](RFC_SINKHORN_MOMENTUM.md) · [原始数据与复现](SINKHORN_RFC_HANDOFF.md)
 
+**2026-12-26 · [FSDPTurbo 八卡完整模型验证](SINKHORN_RFC_HANDOFF.md#八卡完整模型启动验证)**：DeepSeek-V4.1-Flash 的 40 层双表配置在主干权重初始化时显存不足，完成 0 步。仅路由专家的 BF16 权重就需要 126.56 GiB/卡，超过 96 GiB。下方四卡数字来自六层缩比实验，不是完整模型的五组对比。
+
 ## 三种方案
 
 | 固定名称 | 跨步保存 W/M | 更新实现 | 训练中的角色 |

@@ -76,7 +76,7 @@ def checkpoint_arrays(checkpoint, source_layer):
     return array('weight', 'F8_E4M3'), array('scale', 'F8_E8M0')
 
 
-def initialize_table(table, checkpoint, source_layer, out):
+def initialize_table(table, checkpoint, source_layer, out=None):
     weights, scales = checkpoint_arrays(checkpoint, source_layer)
     start = len(weights) * dist.get_rank() // dist.get_world_size()
     for offset in range(0, table.local_rows, 8192):
@@ -90,7 +90,8 @@ def initialize_table(table, checkpoint, source_layer, out):
         if not decoded.isfinite().all() or decoded.abs().max() > 448:
             raise ValueError('Unexpected value outside finite unscaled FP8 range')
         quant = decoded.to(torch.float8_e4m3fn)
-        out[offset:end].copy_(quant.view(torch.uint8))
+        if out is not None:
+            out[offset:end].copy_(quant.view(torch.uint8))
         table.weight.data[offset:end].copy_(quant.float())
     return [start, start + table.local_rows]
 
@@ -211,26 +212,44 @@ def probe_rounding(state, indices, stored):
     return stats
 
 
-def build(args, vocab, device, mesh, *, depth=6, layers=(1, 4)):
+def ptb_model_args(args, vocab, *, depth=6, layers=(1, 4), storage="host_offload"):
     torch.manual_seed(args.seed)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='<unk>')))
     _, compressed = build_compressed_token_map(tokenizer)
     rows = args.rows * dist.get_world_size()
-    cfg = ModelArgs(max_batch_size=args.batch, max_seq_len=args.length + 1, vocab_size=len(vocab), dim=256,
+    # Main infers request capacity at lookup; the pinned PTB branch needs it up front.
+    capacity = {"max_batch_size": args.batch} if "max_batch_size" in ModelArgs.__dataclass_fields__ else {}
+    cfg = ModelArgs(**capacity, max_seq_len=args.length + 1, vocab_size=len(vocab), dim=256,
                     moe_inter_dim=512, n_layers=depth, n_mtp_layers=0, n_heads=4, n_routed_experts=4,
-                    n_activated_experts=2, q_lora_rank=64, head_dim=64, rope_head_dim=32, o_groups=1,
-                    o_lora_rank=64, window_size=args.length + 1, compress_ratios=(0,) * depth, kv_source_layers=(),
+                    n_activated_experts=2, q_lora_rank=64, head_dim=getattr(args, "attention_dim", 64),
+                    rope_head_dim=getattr(args, "rope_dim", 32), o_groups=1,
+                    o_lora_rank=64, window_size=getattr(args, "window", args.length + 1),
+                    compress_ratios=(0,) * depth, kv_source_layers=(),
                     index_source_layers=(), original_seq_len=0, engram_layer_ids=layers, engram_max_ngram_size=3,
                     engram_num_embeddings=(rows, rows), engram_vocab_size=rows // 4 - 256, engram_n_heads=2,
-                    engram_head_dim=WIDTH, engram_compressed_vocab_size=compressed)
-    model = _build_deepseek_v41_model(cfg, tokenizer=tokenizer)
+                    engram_head_dim=WIDTH, engram_compressed_vocab_size=compressed, engram_storage_backend=storage)
+    return tokenizer, cfg
+
+
+def build_backbone(args, vocab, device, *, depth=6, layers=(1, 4), storage="host_offload", a5=None):
+    tokenizer, cfg = ptb_model_args(args, vocab, depth=depth, layers=layers, storage=storage)
+    options = {}
+    if a5:
+        cfg.ops = a5["ops"]
+        options["head_compute_dtype"] = a5["model"]["head_compute_dtype"]
+    model = _build_deepseek_v41_model(cfg, tokenizer=tokenizer, **options)
     initialize_deepseek_v41_model(model)
-    set_ops_backend_config({'mhc_pre_sinkhorn_premix': 'eager', 'mhc_post': 'eager'})
+    set_ops_backend_config(a5["ops"] if a5 else {'mhc_pre_sinkhorn_premix': 'eager', 'mhc_post': 'eager'})
     modules = [model.model.layers[i].engram for i in layers]
     tables = [m.embed for m in modules]
     for m in modules:
         m.embed = torch.nn.Identity()
     model.to(device)
+    return model, modules, tables
+
+
+def build(args, vocab, device, mesh, *, depth=6, layers=(1, 4)):
+    model, modules, tables = build_backbone(args, vocab, device, depth=depth, layers=layers)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.0005, weight_decay=0.0, foreach=False)
     for m, t in zip(modules, tables, strict=True):
         if mesh.size() == 1:

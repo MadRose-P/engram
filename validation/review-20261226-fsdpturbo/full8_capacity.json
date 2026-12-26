@@ -1,0 +1,45 @@
+{
+  "inputs_sha256": {
+    "config_A5.yaml": "80781be37396578e1a43536637e4e70f8a6f2600aaf37b673f54b4894ae2dc7e",
+    "config_full_bf16.json": "d6db353c7ccf12c4a4d169bf5d7f0fb3d8690c1588de3c40c4b41ba8e0cd5780"
+  },
+  "checkpoint": {
+    "model_type": "deepseek_v41",
+    "expert_dtype": "fp4",
+    "indexed_shards": 48,
+    "tables": {
+      "layers.1.engram.embed.weight": {
+        "shape": [
+          384006168,
+          256
+        ],
+        "dtype": "F8_E4M3"
+      },
+      "layers.14.engram.embed.weight": {
+        "shape": [
+          384016682,
+          256
+        ],
+        "dtype": "F8_E4M3"
+      }
+    }
+  },
+  "n_layers": 40,
+  "vision_layers": 32,
+  "experts_per_layer_per_rank": 48,
+  "active_experts_per_token": 6,
+  "vp": 8,
+  "local_rows": [
+    48001024,
+    48002304
+  ],
+  "device_capacity_bytes": 103079215104,
+  "per_device_minimum_bytes": {
+    "routed_expert_weights_bf16": 135895449600,
+    "resident_engram_fp8_w_fp32_m": 122884259840
+  },
+  "host_per_node_table_bytes": {
+    "bf16_weights": 393229631488,
+    "bf16_weights_and_two_fp32_adam_states": 1966148157440
+  }
+}

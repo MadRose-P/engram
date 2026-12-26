@@ -1,4 +1,6 @@
-# 三种方案：实测与复现
+# SinkhornMomentum 与主仓训练验证
+
+**2026-12-26** · [八卡完整模型启动验证](#八卡完整模型启动验证) · [四卡缩比训练器](#fsdpturbo-主仓-a5-卸载基线)。下方三种 Sinkhorn 方案的性能数据来自 12 月 25 日的独立实验。
 
 2026-12-25，单机 Ascend 950DT。[逐步看双列图](SINKHORN_FUSED_IMPLEMENTATION.md) · [原始记录](validation/review-20261225-ends) · [离线校验](validation/verify_sinkhorn_review.py)
 
@@ -63,6 +65,60 @@ A 的外部适配与 B/C 共用门槛、掩码、行列缩放初始化、通信�
 
 固定整表时，B 的 TileLang 设备段从单卡 11.45 ms 到四卡 3.15 ms，加速约 3.64 倍。固定每卡时，四卡合计处理四倍的行。不同卡数使用的物理设备见各文件 `cards`；均为单机，不外推到跨机或整网。
 
+## 八卡完整模型启动验证
+
+**2026-12-26，DeepSeek-V4.1-Flash-1017，0 / 5 步。** 直接运行 [Ascend/FSDPTurbo 1151be9 的 train.py](https://gitcode.com/Ascend/FSDPTurbo/blob/1151be92ba7eaf894744f61f1206b36f93b927ba/examples/deepseek_v41/train.py)。八个进程已启动，日志确认主干分片（FSDP）、专家并行（EP）、词表并行（VP）都是 8。主仓在 `trainer.setup → build_model → initialize_deepseek_v41_model → _materialize_parameters` 给本卡权重分配显存时失败。rank 0 运行时报告容量 91.75 GiB、已分配 89.98 GiB、预留 90.03 GiB、剩余 984.41 MiB，下一块需要 2.11 GiB。七个进程明确报出相同的显存错误，任务退出码 1。**没有进入前向、反向、优化器创建或更新，不能报告训练步时间或稳态峰值。**
+
+[启动配置差异与命令](validation/review-20261226-fsdpturbo/full8_launch.json) · [日志节选（路径缩写）](validation/review-20261226-fsdpturbo/full8_excerpt.txt) · [容量核算结果](validation/review-20261226-fsdpturbo/full8_capacity.json) · [离线核算脚本](validation/check_fsdp_a5_full.py)
+
+**模型和权重。** 本机另有 DeepSeek-V4-Flash-0731，它的配置没有这两张 Engram 表。本次选 V4.1-Flash-1017，索引列出的 48 个权重分片均存在，两个表头记录的格式为 FP8 E4M3。主仓 [完整训练配置](https://gitcode.com/Ascend/FSDPTurbo/blob/1151be92ba7eaf894744f61f1206b36f93b927ba/examples/deepseek_v41/model_config/config_full_bf16.json) 使用 40 层语言主干、32 层视觉塔、索引 1 和 14 两张表，按训练入口要求关闭 MTP/DSpark。默认八卡示例 `config_8p_A5.json` 只有 10 层、单表。本次使用本机分词器，沿用主仓随机初始化路径；未加载 FP8/FP4 推理权重，主仓训练入口要求 BF16。下表均按 1 GiB = 1,073,741,824 字节。
+
+| 目标方案 | 验证状态 | 与该方案有关的独立容量下限 |
+|---|---|---|
+| 主仓·卸载（ElasticBuffer + ActiveRowAdam） | 八卡实跑，主干初始化失败 | 仅路由专家权重 126.56 GiB/卡 |
+| 官方核·不卸载（DeepSeek TileLang） | 未运行，受同一主干限制 | 仅两表 W + M 另需 114.44 GiB/卡 |
+| 官方核·卸载（DeepSeek TileLang） | 未运行，受同一主干限制 | 主干的 126.56 GiB/卡仍需保留 |
+| 双融合·不卸载 | 未运行，受同一主干限制 | 仅两表 W + M 另需 114.44 GiB/卡 |
+| 双融合·卸载 | 未运行，受同一主干限制 | 主干的 126.56 GiB/卡仍需保留 |
+
+**为什么把表卸载也不够？** 主仓默认把 Engram 表和它的两个 Adam 状态放在主机上，主干权重仍在卡上。每层有 384 个路由专家，每个词只选 6 个参与计算，但下一个词可能选到其余专家，所以八卡分片后每卡仍要存 48 个专家。每个专家包含三个 5,120 × 2,304 的矩阵。40 × 48 × 3 × 5,120 × 2,304 × 2 字节 = 126.56 GiB，已超过每卡物理容量 96 GiB。此处还没算注意力、主干梯度、主干优化器和激活。缩短序列或少跑几步无法减掉这些常驻权重。
+
+**为什么不卸载还多一道限制？** 两表实际为 384,006,168 和 384,016,682 行，主仓将各表行数向上对齐到 2,048 的倍数。八卡切分后每卡分别是 48,001,024 和 48,002,304 行。两表合计行数 × 256 ×（1 字节 FP8 W + 4 字节 FP32 M）= 114.44 GiB/卡，未计 G 或临时矩阵。主仓卸载方案则需要全机 366.22 GiB 的 BF16 表，加上两份 FP32 Adam 状态合计 1,831.12 GiB 主机内存。这是容量计算，本次尚未分配 Adam 状态。
+
+**复核。** 本组和下方主仓四卡验证使用隔离的 CANN 9.3.0、Python 3.12.16、PyTorch 2.10.0、torch_npu 2.10.0.post7、Transformers 5.22.2、triton-ascend 3.6.0.post3、cann-ops-transformer 1.0.0、MindSpeed-Ops 5e9ab7c。将 `FSDP_SRC` 指向 1151be9，`DS_CHECKPOINT` 指向 1017 目录。仅核算容量不占卡：
+
+```bash
+python validation/check_fsdp_a5_full.py --source "$FSDP_SRC" --checkpoint "$DS_CHECKPOINT" --hbm-gib 96
+```
+
+启动时使用主仓的 `generate_mock_data_for_vlmodel.py` 生成 64 条样本，每条两张 512 × 512 图、目标文本长度 4096，保留主仓批大小 1、最大序列长度 4096。对照上方启动记录替换 `config_A5.yaml` 的六个路径，采用 `run.sh` 的 CPU 亲和性、HCCL 端口和任务队列设置。未设置额外 HCCL 算法，未改变算子选择、精度、重计算、主干卸载、并行或全局裁剪。启动前确认卡池不可达且服务未启用，等八卡持续空闲后再次检查，运行中未观察到同卡其他进程，退出后确认已释放。
+
+## FSDPTurbo 主仓 A5 卸载基线
+
+这是主仓已有的 **ElasticBuffer + ActiveRowAdam**，独立于下方三种 SinkhornMomentum 实现。固定 [Ascend/FSDPTurbo 主仓 1151be9](https://gitcode.com/Ascend/FSDPTurbo/tree/1151be92ba7eaf894744f61f1206b36f93b927ba)，从 [config_A5.yaml](https://gitcode.com/Ascend/FSDPTurbo/blob/1151be92ba7eaf894744f61f1206b36f93b927ba/examples/deepseek_v41/config_A5.yaml) 读算子和优化器设置。主仓查表时按请求取行，反向把行梯度送给该分片的持有者，CPU 上的 Adam 只更新有稀疏梯度的行。它没有我们卸载版的整表 W/M 往返、稠密 G 或全表归一化。
+
+**共同负载。** 单机四卡，六层文本主干，宽 256、4 个注意力头，两个接入点（索引 1、4），每卡每表 3,000,320 × 256，英文 PTB 每卡 4 条序列，每条 129 个输入位置、128 个预测目标。沿用种子 1541 和检查点 1、14 层的切片初始化。前 6 步预热，随后 30 步计时。均步取最慢卡窗口墙钟除以 30，P50/P95 先逐步取最慢卡；显存取四卡中最大的 PyTorch 已分配张量峰值，另列分配器预留峰值，均为十进制 GB。完整八卡多模态样例的数据、模型及并行规模与本试验不同。
+
+**设备和主机分别记账。** 每卡主机持有两张锁页 BF16 表（共 3.072 GB）和四个 FP32 Adam 状态矩阵（共 12.289 GB），合计约 **15.36 GB**，不含进程本身、稀疏梯度和通信工作区。张量显存不包括所有 HCCL、运行时或 ElasticBuffer 原生分配，不能当成整卡 HBM。每个进程检查两张表的参数已变化、两个矩均在 CPU、优化器步号为 36、没有遗留梯度。各卡的 `audit` 记录实际调用的后端，以及两张表在训练模式下建立的 ElasticBuffer 容量。
+
+**主仓训练器（四卡缩比，已跑通）。** [驱动](validation/benchmark_fsdp_a5_trainer.py)继承主仓 `DeepseekV41Trainer`，替换缩比模型参数和 PTB 输入，记录每步数据。模型包装、训练循环、裁剪、优化器和调度使用主仓实现。FSDP、EP、VP 都是 4，去掉视觉模块和采样分析。注意力、mHC、位置编码、路由和查表按实际调用核验。两张表在每个进程上均有更新，两个 Adam 状态保留在 CPU。以下两行都指定 `HCCL_ALGO='reducescatter:sole{mesh}'`，用于处理本机四卡默认 ReduceScatter 建链超时。第二行用于回看旧形状，不作为默认基线。
+
+| 注意力配置（头宽 / 旋转维度 / 窗口） | 均步 ms | 每步 P50 / P95 ms | 已分配 / 预留峰值 GB | 30 步中触发裁剪 |
+|---|---:|---:|---:|---:|
+| [A5 默认算子，Ascend C，512 / 64 / 128](validation/review-20261226-fsdpturbo/a5trainer4.json) | 128.23 | 131.79 / 138.73 | 0.301 / 0.508 | 30 |
+| [原小模型，eager，64 / 32 / 129](validation/review-20261226-fsdpturbo/a5trainer_original4.json) | 126.50 | 129.08 / 136.05 | 0.317 / 0.436 | 27 |
+
+复现主仓四卡缩比时使用上述主仓环境、PTB 数据和 1017 检查点，按机器规则取得四卡后运行 `torchrun --standalone --nproc-per-node=4 validation/benchmark_fsdp_a5_trainer.py --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" --output "$OUT/a5trainer4.json"`，设置上面的 HCCL 算法。下面的自写循环和后文 12 月 25 日的 Sinkhorn 测试均与此训练器的工作负载不同。
+
+**主干算子对照（自写训练循环）。** [驱动](validation/benchmark_fsdp_host_ptb.py)使用主仓模型和优化器，主干参数复制，驱动负责平均梯度、全局裁剪、调用更新。两组均使用 A5 的 BF16 输出头、Triton 位置编码、Ascend C mHC、eager 路由和门控、ElasticBuffer 查表和反向、AdamW + ActiveRowAdam、余弦调度和全局裁剪 1.0。A5 的 Ascend C SparseFlashMla 要求注意力头宽 512，反向使用窗口 128。表宽一直是 256。
+
+| 注意力配置（头宽 / 旋转维度 / 窗口） | 均步 ms | 每步 P50 / P95 ms | 已分配 / 预留峰值 GB | 30 步中触发裁剪 |
+|---|---:|---:|---:|---:|
+| [A5 默认算子，Ascend C，512 / 64 / 128](validation/review-20261226-fsdpturbo/a5default4.json) | 126.47 | 126.96 / 138.93 | 0.439 / 0.533 | 26 |
+| [原小模型，eager，64 / 32 / 129](validation/review-20261226-fsdpturbo/a5original4.json) | 122.54 | 124.06 / 135.20 | 0.444 / 0.545 | 25 |
+
+此前的 [741.59 ms](validation/review-20261226-fsdpturbo/host4.json) 和 [开启裁剪的 743.27 ms](validation/review-20261226-fsdpturbo/clip4.json) 使用 PyTorch `host_offload`、eager mHC 和位置编码、另一套主干精度和训练配方，仅作兼容记录。下方 Sinkhorn 三方案又使用另一份框架源码和主干配置。不能将不同组的整步时间相减，归因于单个算子、卸载或优化器。
+
 ## 双表整步
 
 [单卡](validation/review-20261225-ends/ptb1.json) · [双卡](validation/review-20261225-ends/ptb2.json) · [四卡](validation/review-20261225-ends/ptb4.json) · [训练驱动](validation/benchmark_sinkhorn_overlap.py)
@@ -120,6 +176,8 @@ A 的外部适配与 B/C 共用门槛、掩码、行列缩放初始化、通信�
 [单独验证 DDR 映射搬运](SINKHORN_OVERLAP.md#映射-ddr把-t4-的搬入交给向量核)：两微批累积，使用主仓全局裁剪；与本页主表的训练窗口不同。
 
 ## 复现环境与命令
+
+以下为 **12 月 25 日三种 Sinkhorn 方案** 的环境。12 月 26 日主仓训练器使用[独立环境和启动参数](#八卡完整模型启动验证)。
 
 单机 Ascend 950DT，CANN 9.2.1，PyTorch 2.10.0、torch_npu 2.10.0.post7、TileLang 0.1.16，[TileKernels 370fc7f](https://github.com/deepseek-ai/TileKernels/tree/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18)、[FSDPTurbo 9b22bb4](https://gitcode.com/sparse/FSDPTurbo/tree/9b22bb4e929ba85b53a7713181630e83a61058fa)。每进程绑 4 个 CPU 核。主机共享。部分任务同时运行在不同 NPU 上；卡号见各份记录的 `cards`。双卡边界和放大步长测试期间观察到同卡其他进程，这两项只判正确性，不计性能。每个卡数组内的五个组合依次运行。单卡对本地分片初始化做了适配。使用英文 PTB 和 DeepSeek-V4.1-Flash-1017 的两张表切片；初始化及输入摘要见 JSON。未执行真实全局裁剪、微批累积、溢出跳步和断点恢复。
 

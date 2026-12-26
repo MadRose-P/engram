@@ -1,0 +1,42 @@
+17:59:41 0 empty devices, host GiB: 1899
+18:00:23 8 empty devices, host GiB: 1928
+18:01:11 checking all devices before launch
+[Rank 0 | Local Rank 0] 2026-12-26 18:01:55,043 INFO [__main__:60] => > Building DeepSeek-V4.1-Flash reference model...
+[Rank 0 | Local Rank 0] 2026-12-26 18:01:59,398 INFO [__main__:60] => > Applying FSDPTurbo parallelism...
+  fsdp       True       8            0        DeviceMesh((fsdp=8), 'npu', stride=(1,))
+  efsdp      False      1            0        DeviceMesh((efsdp=1), 'npu', stride=(8,))
+  ep         True       8            0        DeviceMesh((ep=8), 'npu', stride=(1,))
+  vp         True       8            0        DeviceMesh((vp=8), 'npu', stride=(1,))
+[rank4]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 4; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 982.34 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[Rank 0 | Local Rank 0] 2026-12-26 18:12:03,781 INFO [__main__:60] => > Initializing local DeepSeek-V4.1 parameter shards...
+[rank2]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 2; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 984.34 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[rank0]: Traceback (most recent call last):
+[rank0]:   File "<FSDPTurbo>/examples/deepseek_v41/train.py", line 272, in <module>
+[rank0]:     main()
+[rank0]:   File "<FSDPTurbo>/examples/deepseek_v41/train.py", line 267, in main
+[rank0]:     trainer.setup()
+[rank0]:   File "<FSDPTurbo>/fsdp_turbo/training/trainer.py", line 192, in setup
+[rank0]:     self.model = self.build_model()
+[rank0]:                  ^^^^^^^^^^^^^^^^^^
+[rank0]:   File "<FSDPTurbo>/examples/deepseek_v41/train.py", line 160, in build_model
+[rank0]:     initialize_deepseek_v41_model(
+[rank0]:   File "<FSDPTurbo>/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py", line 740, in initialize_deepseek_v41_model
+[rank0]:     _materialize_parameters(model, device)
+[rank0]:   File "<FSDPTurbo>/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py", line 605, in _materialize_parameters
+[rank0]:     torch.empty_like(parameter, device=device), requires_grad=parameter.requires_grad
+[rank0]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "<A5>/venv/lib/python3.12/site-packages/torch_npu/contrib/transfer_to_npu.py", line 193, in decorated
+[rank0]:     return fn(*args, **kwargs)
+[rank0]:            ^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "<A5>/venv/lib/python3.12/site-packages/torch/_prims_common/wrappers.py", line 315, in _fn
+[rank0]:     result = fn(*args, **kwargs)
+[rank0]:              ^^^^^^^^^^^^^^^^^^^
+[rank0]:   File "<A5>/venv/lib/python3.12/site-packages/torch/_refs/__init__.py", line 5209, in empty_like
+[rank0]:     return torch.empty_permuted(
+[rank0]:            ^^^^^^^^^^^^^^^^^^^^^
+[rank0]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 0; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 984.41 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[rank5]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 5; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 985.59 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[rank1]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 1; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 981.12 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[rank7]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 7; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 974.09 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+[rank3]: torch.OutOfMemoryError: NPU out of memory. Tried to allocate 2.11 GiB (NPU 3; 91.75 GiB total capacity; 89.98 GiB already allocated; 89.98 GiB current active; 975.41 MiB free; 90.03 GiB reserved in total by PyTorch).If reserved memory is >> allocated memory try setting max_split_size_mb to avoid fragmentation.
+<FSDPTurbo>/examples/deepseek_v41/train.py FAILED

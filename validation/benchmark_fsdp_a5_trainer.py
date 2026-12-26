@@ -1,0 +1,181 @@
+"""Four-card PTB workload with the A5 example trainer, FSDPTurbo sharding and native optimizer."""
+import argparse
+from dataclasses import replace
+import gc
+import hashlib
+from importlib.metadata import version
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from time import perf_counter_ns
+
+from benchmark_sinkhorn_local import bind_rank, visible_devices
+
+if __name__ == "__main__" and sys.argv[1:2] != ["--bound"]:
+    bind_rank(__file__)
+
+import torch
+import torch.distributed as dist
+import yaml
+import fsdp_turbo
+from examples.deepseek_v41.train import DeepseekV41Trainer
+from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
+from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram_optimizer import ActiveRowAdam
+from benchmark_fsdp_host_ptb import audit_a5, check_tables
+from benchmark_sinkhorn_overlap import summarize
+from compare_sinkhorn_placement import gather
+from validate_sinkhorn_ptb import batches, corpus, digest, initialize_table, ptb_model_args
+
+
+class PTBTrainer(DeepseekV41Trainer):
+    """Supply PTB inputs and measure the native loop without reimplementing an optimizer step."""
+
+    def __init__(self, config, args):
+        super().__init__(config=config)
+        self.args = args
+        self.records = []
+
+    def build_tokenizer(self):
+        vocab, splits = corpus(self.args.ptb)
+        self.tokens = splits["train"]
+        tokenizer, model_args = ptb_model_args(self.args, vocab, storage="elastic_buffer")
+        self._cached_model_args = replace(model_args, weight_grad_tile_mb=self.config.memory.weight_grad_tile_mb)
+        return tokenizer
+
+    def build_dataloader(self):
+        train = batches(self.tokens, self.args.batch, self.args.length, torch.device("cpu"), self.args.steps)
+        data = [{"input_ids": ids, "labels": ids} for ids, _ in train]
+        return torch.utils.data.DataLoader(data, batch_size=None, num_workers=0)
+
+    def _on_log_step(self, loss, grad_norm, aux_loss=None, indexer_kl=None):
+        super()._on_log_step(loss, grad_norm, aux_loss, indexer_kl)
+        if self._global_step == self.args.warmup:
+            torch.accelerator.synchronize()
+            dist.barrier()
+            torch.accelerator.synchronize()
+            torch.accelerator.reset_peak_memory_stats()
+            self.start = self.prev = perf_counter_ns()
+        elif self._global_step > self.args.warmup:
+            torch.accelerator.synchronize()
+            stop = perf_counter_ns()
+            # Upstream Monitor resets its peaks at the beginning of *every* step.
+            self.records.append(dict(step=self._global_step, step_ms=(stop-self.prev)/1e6,
+                                     allocated=torch.accelerator.max_memory_allocated(),
+                                     reserved=torch.accelerator.max_memory_reserved(),
+                                     loss=float(loss), grad_norm=float(grad_norm)))
+            self.prev = stop
+            self.elapsed = (stop-self.start)/1e6
+            if self._global_step == self.args.steps:
+                self.allocated = max(r["allocated"] for r in self.records)
+                self.reserved = max(r["reserved"] for r in self.records)
+                self.audit = audit_a5(self.args.recipe, self.optimizer.tables)
+
+
+def load_recipe(args, root):
+    src = root / "examples/deepseek_v41/config_A5.yaml"
+    args.yaml_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    recipe = yaml.safe_load(src.read_text())
+    shape = json.loads((src.parent / recipe["model"]["config_path"]).read_text())
+    args.attention_dim, args.rope_dim = shape["head_dim"], shape["rope_head_dim"]
+    args.window = shape["window_size"]
+    if args.original_attention:
+        args.attention_dim, args.rope_dim, args.window = 64, 32, args.length + 1
+        recipe["ops"]["sparse_flash_mla"] = "eager"
+    recipe["run"].update(seed=args.seed, max_steps=args.steps)
+    recipe["run"]["profile"]["enabled"] = False
+    recipe["data"].update(is_multimodal=False, batch_size=args.batch, max_seq_length=args.length+1, num_workers=0)
+    plan = recipe["distributed"]
+    plan.update(fully_shard_parallel_size=4, expert_parallel_size=4, vocab_parallel_size=4)
+    fsdp = plan["fsdp_plan"]
+    for module in ("model.vision", "model.aligner"):
+        fsdp["apply_modules"].pop(module)
+        for key in ("prefetch_modules", "hook_modules"):
+            if module in fsdp[key]:
+                fsdp[key].remove(module)
+    args.recipe = recipe
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ptb.yaml"
+        recipe["checkpoint"]["output_dir"] = str(args.output.resolve().parent / "checkpoints")
+        path.write_text(yaml.safe_dump(recipe, sort_keys=False))
+        return load_config_from_yaml(path)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--ptb", type=Path, required=True)
+    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--original-attention", action="store_true",
+                   help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
+    p.set_defaults(seed=1541, rows=3_000_000, steps=36, warmup=6, batch=4, length=128)
+    args = p.parse_args(sys.argv[2:])
+    if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 4:
+        p.error("Expected four ranks and a fresh output path")
+    root = Path(fsdp_turbo.__file__).resolve().parents[1]
+    commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    if commit != "1151be92ba7eaf894744f61f1206b36f93b927ba":
+        p.error("Expected Ascend/FSDPTurbo main at 1151be9")
+    trainer = PTBTrainer(load_recipe(args, root), args)
+    try:
+        trainer.setup()
+        opt = trainer.optimizer
+        if not isinstance(opt.sparse_optimizer, ActiveRowAdam) or [t.layer_id for t in opt.tables] != [1, 4]:
+            raise RuntimeError("Expected upstream ActiveRowAdam on layers 1 and 4")
+        for t in opt.tables:
+            if t.local_rows != 3_000_320 or t.mesh.get_local_rank() != dist.get_rank():
+                raise RuntimeError("Unexpected VP placement")
+        spans = [initialize_table(t, args.checkpoint, layer) for t, layer in zip(opt.tables, (1, 14), strict=True)]
+        initial = [digest(t.weight) for t in opt.tables]
+        trainer.train()
+        checks = check_tables(opt, initial, args.steps)
+        if len(trainer.records) != args.steps - args.warmup or not all(
+            math.isfinite(x[k]) for x in trainer.records for k in ("loss", "grad_norm")
+        ):
+            raise RuntimeError("Missing or nonfinite measurements")
+        ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
+                            reserved=trainer.reserved, tables=checks, source_ranges=spans, audit=trainer.audit,
+                            cpus=sorted(os.sched_getaffinity(0))))
+        if not dist.get_rank():
+            summary = summarize(dict(ranks=ranks), 0)
+            report = dict(commit=commit, a5_yaml_sha256=args.yaml_hash, seed=args.seed, depth=6,
+                          layers=[1, 4], steps=args.steps, warmup=args.warmup, rows_per_rank=3_000_320,
+                          cards=visible_devices(), device=torch.accelerator.get_device_name(), targets_per_step=2048,
+                          python=sys.version.split()[0], torch=torch.__version__, torch_npu=version("torch-npu"),
+                          packages={k: version(k) for k in ("transformers", "triton-ascend", "cann-ops-transformer")},
+                          train_sha256=hashlib.sha256((args.ptb / "ptb.train.txt").read_bytes()).hexdigest(),
+                          attention_dim=args.attention_dim, rope_dim=args.rope_dim, window_size=args.window,
+                          trainer="DeepseekV41Trainer", model=type(trainer.model).__name__,
+                          hccl_expansion=os.getenv("HCCL_OP_EXPANSION_MODE", "default"),
+                          hccl_algo=os.getenv("HCCL_ALGO", "default"),
+                          optimizer=type(opt).__name__, sparse_optimizer=type(opt.sparse_optimizer).__name__,
+                          ops=args.recipe["ops"], distributed=args.recipe["distributed"],
+                          recipe=args.recipe["optimizer"], storage=args.recipe["model"]["engram_storage_backend"],
+                          summary=summary, ranks=ranks, passed=True)
+        # Release mappings while the pinned tensors and their process groups
+        # still exist. Nothing after train() contributes to the timing window.
+        torch.accelerator.synchronize()
+        dist.barrier()
+        for table in opt.tables:
+            for buffer in table._elastic_buffers.values():
+                buffer.destroy()
+            table._elastic_buffers.clear()
+        dist.barrier()
+        del opt, trainer
+        gc.collect()
+        torch.accelerator.synchronize()
+        dist.barrier()
+        if not dist.get_rank():
+            args.output.parent.mkdir(exist_ok=True, parents=True)
+            args.output.write_text(json.dumps(report, allow_nan=False) + "\n")
+            print(summary, flush=True)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

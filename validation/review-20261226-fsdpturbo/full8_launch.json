@@ -1,0 +1,45 @@
+{
+  "upstream_commit": "1151be92ba7eaf894744f61f1206b36f93b927ba",
+  "native_entry": "examples/deepseek_v41/train.py",
+  "recipe": "examples/deepseek_v41/config_A5.yaml",
+  "date": "2026-12-26",
+  "timezone": "Asia/Shanghai",
+  "host": "8 x Ascend 950DT, 96 GiB per device",
+  "overrides": {
+    "model.model_name_or_path": "<models>/DeepSeek-V4.1-Flash-1017",
+    "model.config_path": "<FSDPTurbo>/examples/deepseek_v41/model_config/config_full_bf16.json",
+    "model.tokenizer_name_or_path": "<models>/DeepSeek-V4.1-Flash-1017",
+    "run.profile.output_dir": "<A5>/profiles/full8",
+    "checkpoint.output_dir": "<A5>/checkpoints/full8",
+    "data.dataset_path": "<A5>/mock/mock_data_pic_num_2_textlen_4096.jsonl"
+  },
+  "launch": "torchrun --standalone --nnodes=1 --nproc-per-node=8 <FSDPTurbo>/examples/deepseek_v41/train.py --config <A5>/full8.yaml --max-steps 5",
+  "mock": {
+    "num_samples": 64,
+    "num_pics": 2,
+    "pic_width": 512,
+    "pic_height": 512,
+    "text_length": 4096,
+    "seed": 42,
+    "expanded_tokens_before_truncation": 4494
+  },
+  "source_log_sha256": "a76c56376613d303e87c9016c3f28c9a654ac3fa2820cfdc4daf7c42aeb755b2",
+  "exit_code": 1,
+  "requested_steps": 5,
+  "completed_steps": 0,
+  "optimizer_constructed": false,
+  "pretrained_weights_loaded": false,
+  "error": "torch.OutOfMemoryError",
+  "phase": "setup > build_model > initialize_deepseek_v41_model > _materialize_parameters",
+  "explicit_oom_ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    7
+  ],
+  "observed_concurrent_processes": false,
+  "performance_samples": 0
+}
