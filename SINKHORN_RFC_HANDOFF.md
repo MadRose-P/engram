@@ -1,5 +1,7 @@
 # SinkhornMomentum 与主仓训练验证
 
+**2026-12-28** · [Fork 四卡卸载对照](#fork-四卡卸载对照)（主仓训练器，同卡组，已接入 Ascend C）。
+
 **2026-12-26** · [八卡完整模型启动验证](#八卡完整模型启动验证) · [四卡缩比训练器](#fsdpturbo-主仓-a5-卸载基线)。下方三种 Sinkhorn 方案的性能数据来自 12 月 25 日的独立实验。
 
 2026-12-25，单机 Ascend 950DT。[逐步看双列图](SINKHORN_FUSED_IMPLEMENTATION.md) · [原始记录](validation/review-20261225-ends) · [离线校验](validation/verify_sinkhorn_review.py)
@@ -64,6 +66,35 @@ A 的外部适配与 B/C 共用门槛、掩码、行列缩放初始化、通信�
 | 每卡 | 4 | 3,000,320 | 45.38 | 11.61 | 11.89 |
 
 固定整表时，B 的 TileLang 设备段从单卡 11.45 ms 到四卡 3.15 ms，加速约 3.64 倍。固定每卡时，四卡合计处理四倍的行。不同卡数使用的物理设备见各文件 `cards`；均为单机，不外推到跨机或整网。
+
+## Fork 四卡卸载对照
+
+**2026-12-28：接入已跑通，当前没有观察到加速。** [GitCode 功能分支](https://gitcode.com/pengshihao/FSDPTurbo/tree/feat/engram-sinkhorn-momentum)从主仓 6f0e3a0 开发。原始记录的 `commit` 是运行时的基准 HEAD，包含当时工作区接入代码；[提交 d75ee1e](https://gitcode.com/pengshihao/FSDPTurbo/commit/d75ee1e)另补了断点恢复、测试和打包。基准脚本与数据在本仓，未向上游提交 PR。
+
+| 同一主仓训练器，4 卡 0–3 | 均步 ms | 整步 P50 / P95 ms | 双表更新 P50 / P95 ms | 张量显存峰值 GB |
+|---|---:|---:|---:|---:|
+| [主仓·卸载 ActiveRowAdam](validation/review-20261228-fork/pairedAdam4.json) | 123.93 | 126.49 / 134.50 | 5.80 / 6.27 | 0.301 |
+| [双融合·卸载 SinkhornMomentum，Ascend C](validation/review-20261228-fork/pairedSM4.json) | 192.59 | 195.23 / 230.16 | 72.02 / 106.60 | 0.301 |
+
+**可比条件。** 六层 PTB、两张表、每卡每表 3,000,320 行，沿用下文四卡主仓训练器的输入与模型尺寸。固定 0–3 号卡，两组分别重建进程，先双融合后主仓。每组预热 6 步、连续 30 步计时。检查点切片、初始表摘要、学习率调度和主干设置相同。两组均采用 ElasticBuffer、FSDP/EP/VP=4、主仓 AdamW 更新主干，30 个计时步都触发全局裁剪。均步是最慢卡窗口时间除以 30。P50 / P95 按步取最慢卡；双表更新由优化器前后钩子测主机墙钟，含数据准备、传输和等待，不是纯核时间。两组的分配器预留峰值均为 0.508 GB。运行中检测到同卡其他进程，双融合计时窗口也有重叠；这是共享机观测，不能当成独占卡的稳定差值。
+
+**结果解读。** 双融合这次每步多 68.66 ms（55.4%）。主仓 CPU 稀疏 Adam 只处理本步有梯度的行。新路径在 CPU 上保存 BF16 查表权重、FP32 动量和历史行标记，每步把本步及以往命中过的行一起送上 NPU，执行准备、五轮行列归一化、写回。每表通信一次标量和五次列统计，归一化阈值仍按完整逻辑行数计算。设备使用单位尺度 FP8 权重，只将过筛行写回主机 BF16 表。第 36 步各卡每表累计命中 39,678–62,207 行。随着历史增加，工作集会增大。单卡两表的主机常驻表和优化器状态从约 15.36 GB 降至约 9.22 GB（按形状推算，含行标记，另计缓存行号、临时张量和运行时）。不能把此组与旧跨步整片搬运的 936.37 ms 直接相减。
+
+**正确性。** [打包验证](validation/verify_fsdp_sinkhorn_packing.py) · [五档原始数据](validation/review-20261228-fork/packing.json)。单卡上与旧版全表 Ascend C 同输入比较，空输入、仅历史、两档稀疏和稠密样本的 W 字节、M、掩码一致。只有 17 行历史动量且本步无梯度时仍改变 62 个权重字节。Fork 内测试覆盖历史行、断点续训和原有表恢复。两种优化器不是同一算法，短跑不验证收敛。
+
+**复现。** 使用下文主仓隔离环境，`FSDP_SRC` 指向上面的 Fork 提交，保留 CANN Python 路径。预编译和单卡全表对照使用不同的动态库。按卡池规则取得对应设备后分别运行训练命令，去掉 `--sinkhorn` 并更换输出文件名即为主仓组。
+
+```bash
+export PYTHONPATH="$FSDP_SRC:$PYTHONPATH"
+python -m fsdp_turbo.ops.sinkhorn_momentum._ascendc.build
+export HCCL_ALGO='reducescatter:sole{mesh}'
+torchrun --standalone --nproc-per-node=4 validation/benchmark_fsdp_a5_trainer.py \
+  --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" --sinkhorn --output "$OUT/pairedSM4.json"
+torchrun --standalone --nproc-per-node=8 validation/benchmark_fsdp_a5_8p.py \
+  --dataset "$MOCK_JSONL" --checkpoint "$DS_CHECKPOINT" --sinkhorn --output "$OUT/fullSM8.json"
+```
+
+**八卡 10 层单表：等待资源，未启动。** [驱动](validation/benchmark_fsdp_a5_8p.py)使用主仓 `config_8p_A5.json`，保留 384,006,168 行 × 256 的完整单表、32 个路由专家、默认图文输入管线；准备预热 2 步、计时 3 步。12 月 28 日卡池服务不可达，等待 25 分钟未获得全空闲的 8 卡，未启动训练，也没有八卡耗时或显存数据。下节的 40 层 OOM 属于另一套配置。
 
 ## 八卡完整模型启动验证
 

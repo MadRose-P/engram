@@ -1,0 +1,42 @@
+[
+  {
+    "rows": 257,
+    "hits": 0,
+    "history": 0,
+    "selected": 0,
+    "changed": 0,
+    "mismatched": 0
+  },
+  {
+    "rows": 1025,
+    "hits": 0,
+    "history": 17,
+    "selected": 17,
+    "changed": 62,
+    "mismatched": 0
+  },
+  {
+    "rows": 2049,
+    "hits": 159,
+    "history": 80,
+    "selected": 239,
+    "changed": 1219,
+    "mismatched": 0
+  },
+  {
+    "rows": 65539,
+    "hits": 86,
+    "history": 3117,
+    "selected": 3203,
+    "changed": 16620,
+    "mismatched": 0
+  },
+  {
+    "rows": 1901,
+    "hits": 1901,
+    "history": 0,
+    "selected": 1901,
+    "changed": 10147,
+    "mismatched": 0
+  }
+]

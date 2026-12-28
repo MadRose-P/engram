@@ -1,0 +1,90 @@
+"""Compare native VP8 host optimizers on the unscaled table in the upstream A5 10-layer example."""
+import argparse
+import gc
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from benchmark_fsdp_a5_trainer import MeasuredTrainer, gather, summarize, visible_devices
+import fsdp_turbo
+import torch
+import torch.distributed as dist
+import yaml
+from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("checkpoint", "dataset", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sinkhorn", action="store_true")
+    args = parser.parse_args()
+    args.warmup, args.steps = 2, 5
+    if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 8:
+        parser.error("Expected eight ranks and a fresh output file")
+    root = Path(fsdp_turbo.__file__).resolve().parents[1]
+    src = root / "examples/deepseek_v41/config_A5.yaml"
+    recipe = args.recipe = yaml.safe_load(src.read_text())
+    shape = src.parent / recipe["model"]["config_path"]
+    model_args = json.loads(shape.read_text())
+    assert model_args["n_layers"] == 10 and model_args["engram_num_embeddings"] == [384006168]
+    recipe["model"].update(config_path=str(shape), model_name_or_path=str(args.checkpoint),
+                           tokenizer_name_or_path=str(args.checkpoint))
+    if args.sinkhorn:
+        recipe["ops"]["sinkhorn_momentum"] = "ascendc"
+    recipe["run"]["max_steps"] = args.steps
+    recipe["data"]["dataset_path"] = str(args.dataset)
+    recipe["checkpoint"]["output_dir"] = str(args.output.parent / "ckpts8")
+    recipe["run"]["profile"]["output_dir"] = str(args.output.parent / "traces8")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "config.yaml"
+        config.write_text(yaml.safe_dump(recipe))
+        trainer = MeasuredTrainer(load_config_from_yaml(config), args)
+    try:
+        trainer.setup()
+        opt = trainer.optimizer
+        table, = opt.tables
+        assert table.local_rows == 48001024 and table.mesh.size() == 8
+        expected = "SinkhornMomentum" if args.sinkhorn else "ActiveRowAdam"
+        assert type(opt.sparse_optimizer).__name__ == expected
+        trainer.train()
+        state = opt.sparse_optimizer.state[table.weight]
+        assert state["step"] == args.steps and table.pending_sparse_grad() is None
+        if args.sinkhorn:
+            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == "ascendc"
+        assert len(trainer.records) == args.steps - args.warmup
+        assert all(math.isfinite(r[k]) for r in trainer.records for k in ("loss", "grad_norm"))
+        ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
+                            reserved=trainer.reserved, audit=trainer.audit, local_rows=table.local_rows,
+                            state_bytes={k: t.nbytes for k, t in state.items() if isinstance(t, torch.Tensor)}))
+        if not dist.get_rank():
+            report = dict(commit=subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                                         text=True).strip(),
+                          a5_yaml_sha256=hashlib.sha256(src.read_bytes()).hexdigest(), model_args=model_args,
+                          steps=args.steps, warmup=args.warmup, cards=visible_devices(), optimizer=expected,
+                          ops=recipe["ops"], hccl_algo=os.getenv("HCCL_ALGO", "default"),
+                          summary=summarize(dict(ranks=ranks), 0), ranks=ranks, passed=True)
+        torch.accelerator.synchronize()
+        dist.barrier()
+        for buf in table._elastic_buffers.values():
+            buf.destroy()
+        table._elastic_buffers.clear()
+        dist.barrier()
+        del table, state, opt, trainer
+        gc.collect()
+        torch.accelerator.synchronize()
+        dist.barrier()
+        if not dist.get_rank():
+            args.output.write_text(json.dumps(report, allow_nan=False) + "\n")
+            print(report["summary"], flush=True)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

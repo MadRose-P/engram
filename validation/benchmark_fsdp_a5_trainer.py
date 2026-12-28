@@ -31,25 +31,26 @@ from compare_sinkhorn_placement import gather
 from validate_sinkhorn_ptb import batches, corpus, digest, initialize_table, ptb_model_args
 
 
-class PTBTrainer(DeepseekV41Trainer):
-    """Supply PTB inputs and measure the native loop without reimplementing an optimizer step."""
+class MeasuredTrainer(DeepseekV41Trainer):
+    """Measure the native loop without reimplementing an optimizer step."""
 
     def __init__(self, config, args):
         super().__init__(config=config)
         self.args = args
         self.records = []
 
-    def build_tokenizer(self):
-        vocab, splits = corpus(self.args.ptb)
-        self.tokens = splits["train"]
-        tokenizer, model_args = ptb_model_args(self.args, vocab, storage="elastic_buffer")
-        self._cached_model_args = replace(model_args, weight_grad_tile_mb=self.config.memory.weight_grad_tile_mb)
-        return tokenizer
+    def build_optimizer(self):
+        opt = super().build_optimizer()
 
-    def build_dataloader(self):
-        train = batches(self.tokens, self.args.batch, self.args.length, torch.device("cpu"), self.args.steps)
-        data = [{"input_ids": ids, "labels": ids} for ids, _ in train]
-        return torch.utils.data.DataLoader(data, batch_size=None, num_workers=0)
+        def start(*_):
+            self.table_start = perf_counter_ns()
+
+        def finish(*_):
+            self.table_ms = (perf_counter_ns() - self.table_start) / 1e6
+
+        opt.sparse_optimizer.register_step_pre_hook(start)
+        opt.sparse_optimizer.register_step_post_hook(finish)
+        return opt
 
     def _on_log_step(self, loss, grad_norm, aux_loss=None, indexer_kl=None):
         super()._on_log_step(loss, grad_norm, aux_loss, indexer_kl)
@@ -66,7 +67,7 @@ class PTBTrainer(DeepseekV41Trainer):
             self.records.append(dict(step=self._global_step, step_ms=(stop-self.prev)/1e6,
                                      allocated=torch.accelerator.max_memory_allocated(),
                                      reserved=torch.accelerator.max_memory_reserved(),
-                                     loss=float(loss), grad_norm=float(grad_norm)))
+                                     loss=float(loss), grad_norm=float(grad_norm), table_ms=self.table_ms))
             self.prev = stop
             self.elapsed = (stop-self.start)/1e6
             if self._global_step == self.args.steps:
@@ -75,10 +76,26 @@ class PTBTrainer(DeepseekV41Trainer):
                 self.audit = audit_a5(self.args.recipe, self.optimizer.tables)
 
 
+class PTBTrainer(MeasuredTrainer):
+    def build_tokenizer(self):
+        vocab, splits = corpus(self.args.ptb)
+        self.tokens = splits["train"]
+        tokenizer, model_args = ptb_model_args(self.args, vocab, storage="elastic_buffer")
+        self._cached_model_args = replace(model_args, weight_grad_tile_mb=self.config.memory.weight_grad_tile_mb)
+        return tokenizer
+
+    def build_dataloader(self):
+        train = batches(self.tokens, self.args.batch, self.args.length, torch.device("cpu"), self.args.steps)
+        data = [{"input_ids": ids, "labels": ids} for ids, _ in train]
+        return torch.utils.data.DataLoader(data, batch_size=None, num_workers=0)
+
+
 def load_recipe(args, root):
     src = root / "examples/deepseek_v41/config_A5.yaml"
     args.yaml_hash = hashlib.sha256(src.read_bytes()).hexdigest()
     recipe = yaml.safe_load(src.read_text())
+    if args.sinkhorn:
+        recipe["ops"]["sinkhorn_momentum"] = "ascendc"
     shape = json.loads((src.parent / recipe["model"]["config_path"]).read_text())
     args.attention_dim, args.rope_dim = shape["head_dim"], shape["rope_head_dim"]
     args.window = shape["window_size"]
@@ -107,6 +124,7 @@ def load_recipe(args, root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ptb", type=Path, required=True)
+    p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--original-attention", action="store_true",
@@ -117,21 +135,32 @@ def main():
         p.error("Expected four ranks and a fresh output path")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
     commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-    if commit != "1151be92ba7eaf894744f61f1206b36f93b927ba":
-        p.error("Expected Ascend/FSDPTurbo main at 1151be9")
     trainer = PTBTrainer(load_recipe(args, root), args)
     try:
         trainer.setup()
         opt = trainer.optimizer
-        if not isinstance(opt.sparse_optimizer, ActiveRowAdam) or [t.layer_id for t in opt.tables] != [1, 4]:
-            raise RuntimeError("Expected upstream ActiveRowAdam on layers 1 and 4")
+        expected = "SinkhornMomentum" if args.sinkhorn else "ActiveRowAdam"
+        if type(opt.sparse_optimizer).__name__ != expected or [t.layer_id for t in opt.tables] != [1, 4]:
+            raise RuntimeError(f"Expected {expected} on layers 1 and 4")
         for t in opt.tables:
             if t.local_rows != 3_000_320 or t.mesh.get_local_rank() != dist.get_rank():
                 raise RuntimeError("Unexpected VP placement")
         spans = [initialize_table(t, args.checkpoint, layer) for t, layer in zip(opt.tables, (1, 14), strict=True)]
         initial = [digest(t.weight) for t in opt.tables]
         trainer.train()
-        checks = check_tables(opt, initial, args.steps)
+        if args.sinkhorn:
+            checks = []
+            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == "ascendc"
+            for table, before in zip(opt.tables, initial, strict=True):
+                state = opt.sparse_optimizer.state[table.weight]
+                after = digest(table.weight)
+                assert state["step"] == args.steps and table.pending_sparse_grad() is None
+                assert state["momentum"].dtype == torch.float32 and state["momentum"].device.type == "cpu"
+                assert before != after and state["momentum"].isfinite().all()
+                checks.append(dict(layer=table.layer_id, initial=before, final=after, steps=state["step"],
+                                   touched=int(state["touched"].sum()), momentum=digest(state["momentum"])))
+        else:
+            checks = check_tables(opt, initial, args.steps)
         if len(trainer.records) != args.steps - args.warmup or not all(
             math.isfinite(x[k]) for x in trainer.records for k in ("loss", "grad_norm")
         ):
