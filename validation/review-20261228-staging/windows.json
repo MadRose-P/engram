@@ -1,0 +1,80 @@
+{
+  "timezone": "Asia/Shanghai",
+  "source": "guard.py / step 6 through step 36 log markers; counts refer to polling observations, not distinct processes",
+  "runs": {
+    "acPacked4": {
+      "window_start": "2026-12-28 15:51:40,461",
+      "window_end": "2026-12-28 15:51:46,215",
+      "before_count": 0,
+      "during": [],
+      "after_count": 0,
+      "log_sha256": "a4a4c32bc372c10b3566416889f8f89d3980ef26be5030c10726051f5e2509fd"
+    },
+    "dsPacked4": {
+      "window_start": "2026-12-28 15:49:12,904",
+      "window_end": "2026-12-28 15:49:18,690",
+      "before_count": 0,
+      "during": [],
+      "after_count": 0,
+      "log_sha256": "f28ec7449d4a6ddf272c0b89ee6f885c8eb03acd6bcf7fda540744a2b0e18de4"
+    },
+    "arPacked4": {
+      "window_start": "2026-12-28 15:54:08,588",
+      "window_end": "2026-12-28 15:54:12,335",
+      "before_count": 0,
+      "during": [],
+      "after_count": 0,
+      "log_sha256": "745cb7e3957b1d73687f7d3d1fafd47b3877b38402574ac8e0b8ad1e0eb1c932"
+    },
+    "fastV1": {
+      "window_start": "2026-12-28 17:38:27,988",
+      "window_end": "2026-12-28 17:38:32,965",
+      "before_count": 23,
+      "during": [],
+      "after_count": 0,
+      "log_sha256": "97141400394cb6c8ff5afec1a695b696e8eda3e940dd08fda7a895259e7ba4b1"
+    },
+    "dsV1": {
+      "window_start": "2026-12-28 17:47:56,645",
+      "window_end": "2026-12-28 17:48:01,692",
+      "before_count": 40,
+      "during": [],
+      "after_count": 4,
+      "log_sha256": "d89cfd0b777f305a64705053fb48bf33ecaaf151c938939c627b173fa8d6da76"
+    },
+    "origV1": {
+      "window_start": "2026-12-28 17:44:54,368",
+      "window_end": "2026-12-28 17:45:04,299",
+      "before_count": 32,
+      "during": [
+        "17:45:00 Concurrent device process on 0",
+        "17:45:00 Concurrent device process on 1",
+        "17:45:00 Concurrent device process on 2",
+        "17:45:00 Concurrent device process on 3"
+      ],
+      "after_count": 8,
+      "log_sha256": "e21c2b42c343fa58f7c84d3bfb256437107b868b917215a3cf3b6528a17da262"
+    },
+    "adamV1": {
+      "window_start": "2026-12-28 17:51:26,806",
+      "window_end": "2026-12-28 17:51:30,726",
+      "before_count": 28,
+      "during": [
+        "17:51:29 Concurrent device process on 0",
+        "17:51:29 Concurrent device process on 1",
+        "17:51:29 Concurrent device process on 2",
+        "17:51:29 Concurrent device process on 3"
+      ],
+      "after_count": 4,
+      "log_sha256": "4fa6cdad8ef1df58fd4b22e8de205b573215ae98ae99b26f475c24baaef94475"
+    },
+    "verifyV1": {
+      "window_start": "2026-12-28 17:18:11,718",
+      "window_end": "2026-12-28 17:18:26,131",
+      "before_count": 10,
+      "during": [],
+      "after_count": 0,
+      "log_sha256": "89d96db1307821d365c1ecfc491b88d8e7df6bf10fcc30662d46aee5f8532ba5"
+    }
+  }
+}

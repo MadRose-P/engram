@@ -1,6 +1,6 @@
 # Engram · SinkhornMomentum
 
-**2026-12-28 · [FSDPTurbo Fork 三组卸载对照](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：六层双表四卡，同一训练器下，主仓·卸载 ActiveRowAdam 124.86 ms/步，官方核·卸载 TileLang 193.77 ms/步，双融合·卸载 Ascend C 192.05 ms/步。单表 62,207 行固定输入回放中，双融合的 CPU 行整理、转换和写回占 77.1%。下文为另一套独立算子与训练实验。
+**2026-12-28 · [FSDPTurbo Fork 四卡卸载与精度对照](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：六层双表，双融合·卸载均步从 192.05 降至 **166.00 ms**，双表更新中位数从 72.34 降至 **45.94 ms**。相同主机适配下官方核·卸载为 168.31 ms/步，主仓·卸载 ActiveRowAdam 基线为 124.86 ms/步。采用同配置跨轮比较；同一份裁剪后梯度下，288 次表更新的权重与动量逐位一致。下文为独立算子与训练实验。
 
 **主推双融合·不卸载。** 在显存不足时，候选方案是双融合·卸载（跨步流水）。两者可选择 TileLang 或手写 Ascend C。基线保留 DeepSeek 四类原核，并用 TileLang 优化了两处必要适配。
 
