@@ -1,6 +1,6 @@
 # Engram · SinkhornMomentum
 
-**2026-12-28 · [FSDPTurbo Fork 接入实测](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：六层双表四卡，主仓·卸载 ActiveRowAdam 123.93 ms/步，双融合·卸载 SinkhornMomentum 192.59 ms/步，张量显存峰值均为 0.301 GB。共享机观测，未见整步提速。此组使用同一主仓训练器，和下文三组独立 Sinkhorn 实验分开看。
+**2026-12-28 · [FSDPTurbo Fork 三组卸载对照](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：六层双表四卡，同一训练器下，主仓·卸载 ActiveRowAdam 124.86 ms/步，官方核·卸载 TileLang 193.77 ms/步，双融合·卸载 Ascend C 192.05 ms/步。单表 62,207 行固定输入回放中，双融合的 CPU 行整理、转换和写回占 77.1%。下文为另一套独立算子与训练实验。
 
 **主推双融合·不卸载。** 在显存不足时，候选方案是双融合·卸载（跨步流水）。两者可选择 TileLang 或手写 Ascend C。基线保留 DeepSeek 四类原核，并用 TileLang 优化了两处必要适配。
 

@@ -95,7 +95,7 @@ def load_recipe(args, root):
     args.yaml_hash = hashlib.sha256(src.read_bytes()).hexdigest()
     recipe = yaml.safe_load(src.read_text())
     if args.sinkhorn:
-        recipe["ops"]["sinkhorn_momentum"] = "ascendc"
+        recipe["ops"]["sinkhorn_momentum"] = args.sinkhorn_backend
     shape = json.loads((src.parent / recipe["model"]["config_path"]).read_text())
     args.attention_dim, args.rope_dim = shape["head_dim"], shape["rope_head_dim"]
     args.window = shape["window_size"]
@@ -125,6 +125,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ptb", type=Path, required=True)
     p.add_argument("--sinkhorn", action="store_true")
+    p.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--original-attention", action="store_true",
@@ -134,6 +135,16 @@ def main():
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 4:
         p.error("Expected four ranks and a fresh output path")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
+    if args.sinkhorn and args.sinkhorn_backend == "tilelang":
+        from fsdp_turbo.ops.registry import register_op
+
+        def official_tilelang(weight, momentum, grad, step, global_rows, group):
+            from sinkhorn_update import update
+
+            return update(weight, momentum, grad, backend="official", group=group,
+                          global_rows=global_rows, weight_step=step)
+
+        register_op("sinkhorn_momentum", "tilelang", devices=("npu",))(official_tilelang)
     commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     trainer = PTBTrainer(load_recipe(args, root), args)
     try:
@@ -150,7 +161,7 @@ def main():
         trainer.train()
         if args.sinkhorn:
             checks = []
-            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == "ascendc"
+            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == args.sinkhorn_backend
             for table, before in zip(opt.tables, initial, strict=True):
                 state = opt.sparse_optimizer.state[table.weight]
                 after = digest(table.weight)
