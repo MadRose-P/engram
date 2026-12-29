@@ -2,7 +2,7 @@
 
 **双融合在卡上算得更快。把 CPU 读写和传输也算进去，现有数据还不能说明完整训练步会稳定变快。** 例如每卡 71,299 行时，当前双融合做一轮本地归一化约需 36 微秒，DeepSeek 版本约需 181 微秒。把一张表的整套设备更新和六次跨卡求和都算上，两者的中位数变成 2.414 和 2.713 毫秒，差距缩小到约 11%。
 
-为什么有些表看起来差不多？时间主要花在两版共用的工作上。早先用同样行数回放一次卸载更新，仅 CPU 取行和写回就用了约 30 毫秒。当前版本的 180 步训练用来核验结果，额外执行了参考计算，不能拿它证明训练提速。
+为什么有些表看起来差不多？时间主要花在两版共用的工作上。早先用同样行数回放一次卸载更新，仅 CPU 取行和写回就用了约 30 毫秒。四卡六层的 180 步训练用来核验结果，额外执行了参考计算，不能拿它证明训练提速。
 
 **先选你想比较的过程。** 下表是阅读索引，每行的计时范围不同。只在同一行里横向比较；不能把不同行相加，也不能用单表时间乘二去推算训练步。
 
@@ -638,7 +638,7 @@ python3 -B validation/verify_sparse_phases.py
 
 **四档的完整设备更新时间中位数，双融合比 DeepSeek 版本少 6.68%～11.04%。** 相比双融合原版，保序版只再少 0.38%～1.51%，这个幅度小于部分样本的波动。9,870 行和 86,933 行的 P95 反而比 DeepSeek 版本高。因此有证据支持的是本地计算和设备更新的中位数更低，尚不能说每次都快。
 
-**为什么前面还有 3.69 ms、43.16 ms 和 130.29 ms？** 以每卡 71,299 行的双融合为例，这里的 2.414 ms 是单独测设备更新的中位数。前文的 3.69 ms 是动态分核前，在[拆开的五段流程](#一张表从主机取出到写回要多久)里等卡算完的平均时间；43.16 ms 是那次不拆段、从 CPU 取行到 CPU 写回的均值。130.29 ms 则是动态分核前、每卡每表平均约 1,794 行的六层双表训练均步。**不能把 3.69 减去 2.414 当成分核收益，也没有测到保序版无额外校验的完整训练均步。**
+**为什么前面还有 3.69 ms、43.16 ms 和 130.29 ms？** 以每卡 71,299 行的双融合为例，这里的 2.414 ms 是单独测设备更新的中位数。前文的 3.69 ms 是动态分核前，在[拆开的五段流程](#一张表从主机取出到写回要多久)里等卡算完的平均时间；43.16 ms 是那次不拆段、从 CPU 取行到 CPU 写回的均值。130.29 ms 则是动态分核前、每卡每表平均约 1,794 行的六层双表训练均步。**不能把 3.69 减去 2.414 当成分核收益。这组四卡实验也没有测到保序版去掉额外校验后的完整训练均步。**
 
 **当前版本精度。** 同一份输入下，保序版与 DeepSeek 版本逐轮比较行系数 r、列系数 c 和跨卡列平方和，最大相对差均为 0，最终 FP8 W、FP32 M 和过筛掩码逐位一致。均分版在种子 2847 上出现的那一个权重差异也消失了。另测 14 组空分片和尾块边界、3 档步长 × 4 档行数。在 [Fork 四卡六层双表 180 步校验](validation/review-20261229-balance/ordered_shadow.json)中，按同一份裁剪后梯度独立复算，1,440 次 BF16 查表权重及 FP32 动量检查均逐位一致。该组末步 loss 为 6.146939，含额外参考计算，只验精度。
 
@@ -685,16 +685,24 @@ python3 -B validation/verify_dynamic_balance.py
 
 **启动记录。** 首次启动在初始化参数时遇到八卡广播错误（HcclBroadcast，507018），当时还没执行优化器。原配置重试通过初始化，在加载图文数据时发现 pyarrow 27 与 NumPy 1.26.4 不兼容。隔离安装 pyarrow 24.0.0 后，主仓数据管线已通过 CPU 预检。这两次尝试都没有完成训练步，均不计时。
 
+**12 月 30 日 01:54，第三次启动进入第一次前向。** 主仓 Adam 组完成了模型初始化、优化器创建和图文加载。主干需要用 AllGather 把分散在八张卡上的参数片收齐，才能往下算。0 号卡的通信日志显示，先前的 Mesh 操作申请 7 条通道，随后的 MeshConcur 操作申请 14 条。等待 120 秒后仍只有 7 条就绪，其余 7 条还在连接，最终报错 EI0006。此时还没有完成反向，更没有更新 Engram 表。**这轮完成 0 个训练步，不能据此比较优化器。**
+
+**02:46，八卡通信预检通过。** 三组复测统一给两种通信操作指定 Mesh：前向用 AllGather 收齐参数，反向用 ReduceScatter 把主干梯度相加，再将每一片交给对应的卡。每卡分别用 256 个和 16,777,216 个 BF16 数测试。[预检脚本](validation/check_fsdp_mesh_8p.py)抽查收集后每个分片的首元素，再核对求和分发后的全部元素，[两档都通过](validation/review-20261230-comm/probe.json)。预检没有运行模型，不计入训练时间。后续对照使用相同的通信设置，不能将结果标成默认通信配置的成绩。
+
 **计时方法。** [八卡驱动](validation/benchmark_fsdp_a5_8p.py)调用主仓训练器，每组独立启动，跑 5 步，前 2 步预热。完整均步取八卡中最长的连续 3 步时间除以 3，包含前向、反向、裁剪、主干和表更新。表更新从表优化器接手梯度到写回主机表结束，每步取最慢卡，再取 3 步的中位数。这一段包含在整步中。单卡显存峰值取计时期间八卡中最高的已分配张量字节数，主机表和优化器状态另外统计。三个样本只能用于短跑观察。
 
 <details>
 <summary>复现八卡十层训练</summary>
 
-沿用[主仓环境](#八卡完整模型启动验证)，使用 NumPy 1.26.4、pyarrow 24.0.0、datasets 5.2.0 和[四卡对照的计算核依赖](#复现四卡)。把 `FSDP_SRC` 指向 3eace2c，`DS_CHECKPOINT` 指向本机 1017 模型目录，`OUT` 指向新建的空目录。图文样本用主仓 `examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py` 生成，参数为 `--num_samples 64 --num_pics 2 --pic_width 512 --pic_height 512 --text_length 4096 --seed 42`，`DATASET` 指向生成的 JSONL。按本机用卡规则取得八卡，使用主仓 `run.sh` 的 CPU 绑定、HCCL 端口及任务队列设置，三组依次执行。这里不沿用四卡专用的 HCCL 算法覆盖。
+沿用[主仓环境](#八卡完整模型启动验证)，使用 NumPy 1.26.4、pyarrow 24.0.0、datasets 5.2.0、pybind11 3.0.1 和[四卡对照的计算核依赖](#复现四卡)。先加载 CANN 环境，再在已有的 `PYTHONPATH` 前添加仓库路径。第一次前向会编译稀疏注意力依赖的 Python 接口，当前编译脚本接受的 pybind11 最高版本是 3.0.1。
+
+把 `FSDP_SRC` 指向 3eace2c，`DS_CHECKPOINT` 指向本机 1017 模型目录，`OUT` 指向新建的空目录。图文样本用主仓 `examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py` 生成，参数为 `--num_samples 64 --num_pics 2 --pic_width 512 --pic_height 512 --text_length 4096 --seed 42`，`DATASET` 指向生成的 JSONL。按本机用卡规则取得八卡，使用主仓 `run.sh` 的 CPU 绑定、HCCL 端口及任务队列设置，三组依次执行。复现默认通信配置的失败尝试时，去掉下面的 `HCCL_ALGO` 设置。
 
 ```bash
 export PYTHONPATH="$FSDP_SRC:$TILEKERNELS_ROOT:$PYTHONPATH"
 export TILELANG_DEFAULT_TARGET=ascend TASK_QUEUE_ENABLE=2 HCCL_NPU_SOCKET_PORT_RANGE=auto
+export HCCL_ALGO='allgather:sole{mesh};reducescatter:sole{mesh}'
+torchrun --standalone --nproc-per-node=8 validation/check_fsdp_mesh_8p.py "$OUT/probe.json"
 export CPU_AFFINITY_CONF=1,npu0:144-155,npu1:156-167,npu2:48-59,npu3:60-71,npu4:72-83,npu5:84-95,npu6:168-179,npu7:180-191
 run_eight() {
     torchrun --standalone --nproc-per-node=8 validation/benchmark_fsdp_a5_8p.py \
