@@ -127,3 +127,76 @@
 | 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L281) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L142) · [Ascend C 的 writebackVF](validation/sinkhorn_ascendc.asc#L144) · [applyWeight](validation/sinkhorn_ascendc.asc#L75) |
 
 [四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261225-ends/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。
+
+---
+
+## 接入 FSDPTurbo：从查表到写回
+
+[打开框架双列大图](validation/sinkhorn_fsdp_flow.png) · [第二阶段：框架实测](SINKHORN_RFC_HANDOFF.md#第二阶段接入-fsdpturbo) · [逐步精度与裁剪](SINKHORN_RFC_HANDOFF.md#逐步精度与裁剪)
+
+前一张图从 **W、G、M 已在显存** 开始。这张图再往前走，从输入词查表开始，一直跟到下一步能读到新权重。**左列是 FSDPTurbo 默认的主仓·卸载（ActiveRowAdam），右列是 Fork 的双融合·卸载（Ascend C）。** 两边都把 BF16 查表权重留在 CPU；右边只把本次更新所需的行送到 NPU。新图从 01 重新编号。
+
+![主仓·卸载与双融合·卸载的逐步对照：前向、反向和全局裁剪共用，从选择表行开始分叉，写回主机表后汇合](validation/sinkhorn_fsdp_flow.png)
+
+**第三组“官方核·卸载”在哪里？** 沿右列走，只将绿色的 08、09 换成前图左列的 DeepSeek 四类 TileLang 核和两处适配核。橙色的行整理、搬运、精度转换和主机写回相同，筛行门槛与通信规则也相同。这个对照只在[实验驱动](validation/benchmark_fsdp_a5_trainer.py)中注册。左列的“主仓”指 FSDPTurbo，右列可替换的“官方核”指 DeepSeek，二者不是同一个基线。
+
+### 01–04　哪些事情仍由训练器决定
+
+假设一句话里两个位置都要查第 7 行。前向时，模型根据输入词和它前面的词算出行号。VP（词表并行）把表按行分给各卡，负责保存第 7 行的进程就是这行的“持有者”。ElasticBuffer 把这一行送到需要它的卡。**此时只读 W，不执行 SinkhornMomentum。**
+
+反向时，两个位置都对第 7 行产生梯度，贡献送回持有者并按行相加。这里的“稀疏梯度”可以想成两列：一列是行号，另一列是该行 256 个梯度值。训练器到达更新边界后，把主干和表梯度一起计入全局范数，必要时按同一个比例缩小。两列都等这一步结束，再由组合优化器先更新主干、后更新表。不会在某一层反向刚结束时就提前改表。
+
+[训练器先裁剪再更新](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/training/trainer.py#L333) · [表梯度如何计入裁剪](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py#L371) · [组合优化器的调用顺序](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L163)
+
+### 05–07　为什么两边送去更新的行数不同
+
+假设上一步只有第 7 行留下动量，这一步有第 12 行的梯度，第 900 行从来没被用过。下面的编号是原表的行号。
+
+| 原表行号 | 本步梯度 G | 旧动量 M | 主仓·卸载 | 双融合·卸载 |
+|---|---|---|---|---|
+| 7 | 零 | 非零 | 本步不更新 | 保留这行，填零梯度，旧动量仍影响方向 |
+| 12 | 非零 | 零 | 更新权重和两个矩 | 保留这行，填入裁剪后的梯度 |
+| 900 | 零 | 零 | 本步不更新 | 从未进入历史集合，省去搬运和计算 |
+
+右列把原表第 7、12 行按顺序紧挨着放在一起，临时编号变成 0、1，这就叫**打包**。只需告诉设备“把第 12 行的梯度填在位置 1”，位置 0 的梯度保持为零。写回时再按原行号放回 7、12 行。第 900 行的方向长度为零，可以不搬，但求全表平均长度时仍要把它算在分母里。分母也不含为分片对齐而填充的假行。
+
+实际实现按稀疏梯度里出现过的行号维护历史集合，不逐行检查旧动量是否已经衰减到零。前向命中、合并后梯度非零、最终过筛是三个不同的条件。例如，两个位置传回的梯度恰好相抵，命中过的行也会得到零梯度。
+
+### 08–11　设备算完，怎样保证下一次查表正确
+
+右列 08 对应前图 02–07：更新 M、计算 A 的长度、筛行、交替更新 r 和 c。09 对应前图 08–09：完成最后一次行归一化，直接算出打包后的 FP8 权重。这里用的是训练器调度后的表学习率，前图的固定步长 0.00018 属于早期模拟实验。
+
+权重还要回到 CPU 的 BF16 表，下一次前向才读得到。比如原值是 1.01 附近的一个 BF16 数，转 FP8 后可能变成 1。若该行没过筛，直接把 1 写回就会误改权重。所以右列 07 在卡上保留原始 BF16 值，到 10 才按掩码选择：**过筛取更新值，没过筛取原值；两类行都写回新动量。** 这张表回传、写回完毕，下一张表才复用缓冲区。
+
+### 框架侧改了哪些地方
+
+[示例入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/examples/deepseek_v41/train.py#L205)读取 `ops.sinkhorn_momentum`。不设置时，[组合优化器](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L143)继续用 ActiveRowAdam；设为 `ascendc` 时改用 SinkhornMomentum。算子通过 FSDPTurbo 的后端注册和 PyTorch 的张量接口调用，[Ascend C 源码和编译入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/ops/sinkhorn_momentum/_ascendc)随 Fork 提供，首次使用或预编译时生成本机缓存。纯 PyTorch 的 `eager` 用于参考核验。
+
+| 右列环节 | 初版接入 | 当前接入 |
+|---|---|---|
+| 05 选行 | 合并本步和历史行号，按原行号排序 | 合并本步和历史行号，按原行号排序 |
+| 06 取 W、M | 每次新建临时张量，CPU 把 W 转成 FP8 | 两表共用 BF16 W 和 FP32 M 暂存区；发出 W 时可继续在 CPU 取 M |
+| 07 构造 G | CPU 为整个打包集合填 G，再传到卡上 | 只传本步梯度和位置，NPU 填 G，同时在卡上把 W 转成 FP8 |
+| 08、09 设备计算 | 准备、筛行、五轮行列归一化、最后按行归一化和写回 | 准备、筛行、五轮行列归一化、最后按行归一化和写回 |
+| 10 返回主机 | 传回 M、掩码和 FP8 W，CPU 找出过筛行、转换并写回 | 在 NPU 选好 BF16 值，回传 M 和 W，CPU 按打包行号写回 |
+
+[主机适配与缓存](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py#L69)最多保留 131,072 行 × 256 × 6 字节，即 192 MiB。超过时仍处理所有打包行，改用普通临时内存。这个限制只管缓存。跨步保留的是 CPU 表、FP32 动量和历史行标记；断点还记录步号，恢复后重建行号缓存。两种优化器的断点状态分开存放。
+
+[四卡六层双表实测](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)中，双融合·卸载从 192.05 降到 166.00 ms/步，双表更新中位数从 72.34 降到 45.94 ms。官方核·卸载复用同样的框架优化，从 193.77 降到 168.31 ms/步。这里没有把前图模拟实验的整片搬运时间算进来。
+
+### 本步没命中的行，能否只乘一个系数？
+
+**以下是可行性分析，未修改算子。** 判断计算能否简化，应看裁剪、合并之后这一行的 G 是否为零。最容易无额外检查就确定的是：这行在历史集合里，却没有出现在本步梯度行号中。
+
+以第 7 行为例，G 为零时，准备阶段确实只需做 **新 M = 0.95 × 旧 M**，候选方向也简化为 **A = 0.95 × 新 M**。每个坐标都乘同一个数，这是向量乘标量。直接更新 256 个 FP32 数时，仍要读写 256 个数；按前图每段 64 个数的做法，一行有四段。可以省掉读零梯度、转换和加法。为保持原先的 FP32 舍入顺序，不直接把两次乘法合成一次乘 0.9025。
+
+接下来还有两道判断：
+
+1. **没过筛。** 新 M 仍要保存。数学上该行对列统计的贡献为零，W 保持原值。当前实现将 r 设为零，仍按块执行；若想跳过后面的实际计算，还要付出筛选和重新组织行号的代价。
+2. **过筛。** 该行仍要贡献每一列的平方和，还可能更新 W。例如只看两列，历史行第一次归一化后是 [0.6, 0.8]，另一行是 [0, 1]。两列的平方和就是 [0.36, 1.64]；漏掉历史行就成了 [0, 1]，连另一行第二列的缩放也会算错。每一轮列缩放不同，无法只靠一个整行系数完成后续更新。
+
+**这批数据中，历史行有多少？** [第 36 步逐卡记录](validation/review-20261228-staging/verifyV1.json)里，取层索引 4 的表，四卡共打包 203,760 行，其中 202,394 行过筛。[缩比模型](validation/validate_sinkhorn_ptb.py#L215)每个位置查 2 阶 × 每阶 2 个头，即 4 行。按[输入长度](validation/validate_sinkhorn_ptb.py#L50)计算，四卡本步最多发出 4 卡 × 4 条序列 × 129 个位置 × 4 行 = 8,256 次查询；重复查询只会让不同的行更少。因此至少 **194,138 行**本步没查到却过了筛。这是该表该步的下界，不是全模型的固定比例。
+
+**能省多少？** 双融合在准备、五轮归一化和写回时各读一次 G，一行 BF16 梯度占 256 × 2 = 512 字节。仅以上面 194,138 行为例，若能完全跳过它们的 G，四卡这张表这一步可少发出 194,138 × 512 × 7 ≈ **696 MB** 的卡内逻辑读取。这里没有扣缓存命中、额外索引和分支开销，既不是实测 HBM 流量，也不是 CPU 到 NPU 的传输量。新版已经只从主机传本步的梯度值。
+
+更保守的思路是保留原行序，按 16 行一块判断：整块都没有本步梯度才走简化路径，混合块沿用现有计算。这样不会因为按类别重排而改变列平方和的累加顺序。实际能省多少取决于纯历史块的比例；即使完全跳过零梯度的读取，仍要处理历史行的 W、M、归一化与每表六次跨卡求和。现有记录没有逐块分布，不能据此给出实测提速。
