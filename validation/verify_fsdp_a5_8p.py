@@ -1,9 +1,9 @@
 """Recompute the eight-rank training window and compare matched inputs without an NPU."""
+import argparse
 import json
 import math
 from pathlib import Path
 from statistics import median
-import sys
 
 
 def verify(path):
@@ -17,6 +17,7 @@ def verify(path):
     assert run["optimizer"] == ("SinkhornMomentum" if backend else "ActiveRowAdam")
     states = ["momentum"] if backend else ["exp_avg", "exp_avg_sq"]
     for rank in ranks:
+        assert rank["history"] == ranks[0]["history"]
         assert rank["local_rows"] == 48_001_024 and rank["weight_bytes"] == 48_001_024 * 256 * 2
         assert rank["state_bytes"] == {k: rank["weight_bytes"] * 2 for k in states}
         assert rank["audit"]["used"].get("sinkhorn_momentum", {}).get("backend") == backend
@@ -41,10 +42,30 @@ def verify(path):
     return run
 
 
+def verify_updates(path, runs):
+    check = json.loads(path.read_text())
+    assert check["passed"] and "summary" not in check
+    match, = [r for r in runs if r["ops"].get("sinkhorn_momentum") == "ascendc"]
+    for key in match.keys() - {"summary", "ranks"}:
+        assert match[key] == check[key], key
+    ranks = check["same_gradient_checks"]
+    assert len(ranks) == 8
+    for rank, expected in zip(ranks, match["ranks"]):
+        assert [item["step"] for item in rank] == list(range(1, 6))
+        assert [[item["rows"]] for item in rank] == expected["rows"]
+        for item in rank:
+            assert 0 <= item["zero_kept"] <= item["zero_rows"] <= item["rows"]
+            assert 0 <= item["kept"] - item["zero_kept"] <= item["rows"] - item["zero_rows"]
+    for key in ("rows", "zero_rows", "kept", "zero_kept"):
+        print(key, [sum(r[i][key] for r in ranks) for i in range(5)])
+
+
 def main():
-    runs = [verify(Path(name)) for name in sys.argv[1:]]
-    if not runs:
-        sys.exit("Pass one or more raw eight-rank training reports.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reports", type=Path, nargs="+")
+    parser.add_argument("--check-updates", type=Path, help="Separate training run with a reference replay")
+    args = parser.parse_args()
+    runs = [verify(path) for path in args.reports]
     first = runs[0]
     for other in runs[1:]:
         for key in ("model_args", "seed", "recipe", "distributed", "a5_yaml_sha256", "dataset_sha256",
@@ -53,7 +74,14 @@ def main():
         assert {k: v for k, v in first["ops"].items() if k != "sinkhorn_momentum"} == {
             k: v for k, v in other["ops"].items() if k != "sinkhorn_momentum"}
         assert [r["rows"] for r in first["ranks"]] == [r["rows"] for r in other["ranks"]]
-    print("Rows per rank per step:", [r["rows"] for r in first["ranks"]])
+    print("Rows per rank per step:", [[rows[0] for rows in r["rows"]] for r in first["ranks"]])
+    for i, left in enumerate(runs):
+        for j, right in enumerate(runs[i + 1:], i + 1):
+            history = zip(left["ranks"][0]["history"], right["ranks"][0]["history"])
+            delta, step = max((abs(a[1] - b[1]), a[0]) for a, b in history)
+            print(args.reports[i].stem, args.reports[j].stem, "max loss difference:", delta, "step:", step)
+    if args.check_updates:
+        verify_updates(args.check_updates, runs)
 
 
 if __name__ == "__main__":

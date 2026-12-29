@@ -17,13 +17,55 @@ import yaml
 from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
 
 
+def check_updates(opt, table):
+    """Replay only the rows touched in this step; cloning an entire VP shard would cost 74 GB."""
+    from sinkhorn_update import update
+
+    checks = []
+    weight = table.weight
+    device = torch.device(table.mesh.device_type)
+
+    @torch.no_grad()
+    def reference(optimizer, args, kwargs):
+        grad, = kwargs["sparse_gradients"]
+        grad = grad.coalesce()
+        rows = grad.indices()[0]
+        before = weight[rows]
+        state = optimizer.state.get(weight)
+        moment = state["momentum"][rows] if state else torch.zeros_like(before, dtype=torch.float32)
+        w = before.to(device).to(torch.float8_e4m3fn)
+        m = moment.to(device)
+        g = grad.values().to(device=device, dtype=torch.bfloat16).contiguous()
+        keep = update(w, m, g, backend="official", group=table.mesh.get_group(),
+                      global_rows=table.logical_num_embeddings, weight_step=optimizer.param_groups[0]["lr"])
+        expected = torch.where(keep[:, None], w.bfloat16(), before.to(device)).cpu()
+        zero = (g == 0).all(dim=1)
+        pending.append((rows, expected, m.cpu(), int(zero.sum()), int(keep.sum()), int((zero & keep).sum())))
+
+    @torch.no_grad()
+    def compare(optimizer, args, kwargs):
+        rows, expected, moment, zeros, kept, zeros_kept = pending.pop()
+        state = optimizer.state[weight]
+        assert torch.equal(weight[rows].view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(state["momentum"][rows].view(torch.int32), moment.view(torch.int32))
+        checks.append(dict(step=state["step"], rows=len(rows), zero_rows=zeros, kept=kept, zero_kept=zeros_kept))
+
+    pending = []
+    opt.register_step_pre_hook(reference)
+    opt.register_step_post_hook(compare)
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--sinkhorn", action="store_true")
+    parser.add_argument("--check-updates", action="store_true", help="Replay the same gradients; omit timings")
     parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
     args = parser.parse_args()
+    if args.check_updates and not (args.sinkhorn and args.sinkhorn_backend == "ascendc"):
+        parser.error("--check-updates requires the fused Sinkhorn run")
     args.warmup, args.steps = 2, 5
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 8:
         parser.error("Expected eight ranks and a fresh output file")
@@ -54,6 +96,8 @@ def main():
         assert table.local_rows == 48001024 and table.mesh.size() == 8
         expected = "SinkhornMomentum" if args.sinkhorn else "ActiveRowAdam"
         assert type(opt.sparse_optimizer).__name__ == expected
+        if args.check_updates:
+            checks = check_updates(opt.sparse_optimizer, table)
         trainer.train()
         state = opt.sparse_optimizer.state[table.weight]
         assert state["step"] == args.steps and table.pending_sparse_grad() is None
@@ -66,6 +110,9 @@ def main():
                             elapsed_ms=trainer.elapsed, allocated=trainer.allocated, weight_bytes=table.weight.nbytes,
                             reserved=trainer.reserved, audit=trainer.audit, local_rows=table.local_rows,
                             state_bytes={k: t.nbytes for k, t in state.items() if isinstance(t, torch.Tensor)}))
+        if args.check_updates:
+            assert len(checks) == args.steps
+            checked = gather(checks)
         if not dist.get_rank():
             report = dict(commit=subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                                          text=True).strip(),
@@ -75,6 +122,10 @@ def main():
                           steps=args.steps, warmup=args.warmup, cards=visible_devices(), optimizer=expected,
                           ops=recipe["ops"], hccl_algo=os.getenv("HCCL_ALGO", "default"),
                           summary=summarize(dict(ranks=ranks), 0), ranks=ranks, passed=True)
+            if args.check_updates:
+                report.pop("summary")
+                report.pop("ranks")
+                report["same_gradient_checks"] = checked
         torch.accelerator.synchronize()
         dist.barrier()
         for buf in table._elastic_buffers.values():
@@ -87,7 +138,7 @@ def main():
         dist.barrier()
         if not dist.get_rank():
             args.output.write_text(json.dumps(report, allow_nan=False) + "\n")
-            print(report["summary"], flush=True)
+            print(report.get("summary", "Same-gradient checks passed"), flush=True)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

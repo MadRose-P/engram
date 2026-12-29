@@ -728,7 +728,20 @@ python3 -B validation/verify_dynamic_balance.py
 
 两组 Sinkhorn 逐步 loss 的最大绝对差为 **2.043280**，双融合与主仓 Adam 的最大绝对差为 **1.352597**，都在第 5 步。两组 Sinkhorn 在第 1 步裁剪前的全局梯度范数就已有差异（87.365509 与 87.365829）。独立训练的输入样本相同，实际交给优化器的梯度未必相同。不能由此把 loss 差归因于某个算子，也不能宣称训练轨迹一致或长期收敛更好。
 
-[离线复核脚本](validation/verify_fsdp_a5_8p.py)会核对三组的配置、输入摘要、实际调用、逐卡行数和计时窗口。已有记录可以直接运行 `python3 -B validation/verify_fsdp_a5_8p.py validation/review-20261230-eight/*.json`。
+#### 八卡同一份梯度下的写回校验
+
+**04:01，八卡 × 5 步，40 次逐卡比较全部通过。** 这次单独运行双融合训练。在每一步全局裁剪完成后，取出本步有梯度记录的行，把同一份旧权重、旧动量和梯度交给 DeepSeek 版本复算。参考结果只用于比较，训练仍使用双融合的结果。每步写回主机表后，逐位比较这些行的 BF16 权重和 FP32 动量，两者都完全一致。额外计算的时间没有计入前面的性能表。
+
+每一步，八卡合起来都有 **552 行带梯度记录，其中 24 行的 256 个梯度值全为零**。这 24 行进入了优化器，但都没有通过方向筛选；另外 528 行都通过了筛选。缺席的行没有梯度记录，根本没有打包进这次计算。这里看到的零梯度行连续五步都没过筛，不能推断带有历史动量的零梯度行也一定不过筛。
+
+这项检查回答的是“给两版相同的输入，写回值是否相同”。它没有重放前面两次独立训练的全部前向和反向，也没有定位第 5 步 loss 差异的来源。[逐卡校验记录](validation/review-20261230-eight/checks/same_gradient.json)只保留检查结果与行数，未保存原始梯度。
+
+[离线复核脚本](validation/verify_fsdp_a5_8p.py)可以用仓内记录核对配置、输入摘要、实际调用、计时窗口、loss 差值和各步行数。重新逐位比较需要按下方步骤运行八卡训练。
+
+```bash
+python3 -B validation/verify_fsdp_a5_8p.py validation/review-20261230-eight/*.json \
+    --check-updates validation/review-20261230-eight/checks/same_gradient.json
+```
 
 <details>
 <summary>复现八卡十层训练</summary>
@@ -750,7 +763,9 @@ run_eight() {
 run_eight --output "$OUT/adam.json"
 run_eight --sinkhorn --sinkhorn-backend tilelang --output "$OUT/ds.json"
 run_eight --sinkhorn --output "$OUT/fused.json"
-python3 -B validation/verify_fsdp_a5_8p.py "$OUT/adam.json" "$OUT/ds.json" "$OUT/fused.json"
+run_eight --sinkhorn --check-updates --output "$OUT/check.json"
+python3 -B validation/verify_fsdp_a5_8p.py "$OUT/adam.json" "$OUT/ds.json" "$OUT/fused.json" \
+    --check-updates "$OUT/check.json"
 python -B validation/check_fsdp_8p_rows.py --checkpoint "$DS_CHECKPOINT" --dataset "$DATASET" \
     "$OUT/adam.json" "$OUT/ds.json" "$OUT/fused.json"
 ```
