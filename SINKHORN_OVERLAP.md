@@ -1,99 +1,81 @@
-# 双融合·卸载：先搬旧状态，等梯度齐了再更新
+# FSDPTurbo 稀疏卸载：行号、预取与写回
 
-[三种方案](README.md#三种方案)中，C 固定使用**跨步流水**。B 和 C 的设备核、梯度输入格式、权重写回规则相同。C 用主机内存保存两张表的权重 W 和动量 M，显存只留一张表大小的暂存槽。H2D 指主机到卡，D2H 指卡到主机。下面 T1、T4 分别是第 1、4 层（从 0 编号）的两张表。
+**状态：设计讨论，尚未接入。** 本文以 [Fork d4630ea](https://gitcode.com/pengshihao/FSDPTurbo/commit/d4630eabec7434388f270edb9190d823ee89ddee) 为当前实现。旧的整片搬运原型、DDR 映射数据和复现命令已保存在[历史版本](https://github.com/MadRose-P/engram/blob/78d6ab201cab2d6f252c2b21ff98ea2ea4b6dad0/SINKHORN_OVERLAP.md)。本页的“表”是某个接入层的一张 Engram 表；每卡只负责其中一段行，称为 VP 分片。
 
-**当前怎样 load？** T1、T4 各有一份锁页的主机 W/M；G 在 HBM。首表预取和两表交接都用 PyTorch `copy_(non_blocking=True)`，上传流把旧 W/M 搬到一个可复用的 HBM 槽，计算流等该槽就绪。然后 Ascend C 的 `loadGM` 才把 HBM 中的数搬入 UB。准备时每块读 16 行旧 M 和 G；写回时每块读 16 行新 M、G、W 和 r，每核还读一次 c。核里没有把主机裸指针当作显存指针使用。[暂存槽与事件](validation/benchmark_sinkhorn_overlap.py#L36) · [Ascend C 搬入](validation/sinkhorn_ascendc.asc#L171)
+[当前框架双列图](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [当前实测与全尺寸行数估计](SINKHORN_RFC_HANDOFF.md#稀疏分段与全尺寸推算)
 
-| 时机 | B 双融合·不卸载 | C 双融合·卸载 |
+## 先分清两种收益
+
+**算子贡献**：只换准备、归一化和最终写回的设备核，比较 DeepSeek 官方核·卸载 TileLang 与双融合·卸载 Ascend C。**框架贡献**：对两种设备核使用相同的行号整理、暂存、预取和回传策略。分别计算两种后端启用该策略前后的收益。用相同梯度核验 W、M 和掩码；不要拿升级了搬运的双融合去比沿用旧搬运的官方核。主仓 ActiveRowAdam 另列为训练基线，选行一致，更新公式不同。
+
+## 一张表现在经过哪些步骤
+
+假如本次稀疏梯度列出第 7、12 行，第 7 行的梯度恰好全零，第 900 行以前命中过但本次缺席。仍然要取 7、12 两行的旧权重 W 和旧动量 M；绝不因为 900 有动量就把它加入更新。NPU 只算打包行，筛行分母仍用全表的逻辑行数。
+
+| 时点 | 现在做什么 | 此时能确定什么 |
 |---|---|---|
-| 本步前向 | NPU 取 FP8 行转 BF16 | CPU 取 BF16 查表副本 |
-| 前向结束到反向期间 | W/M 已在卡上 | H2D 预取 T1 旧 W/M，同时做反向 |
-| 持有者合并梯度 | NPU 按行累加 FP32 | CPU 按行累加 FP32 |
-| 准备好 G | NPU 上的 BF16 稠密分片 | NPU 上的 BF16 稠密分片 |
-| 允许开始写表 | 全部梯度就绪后 | 全部梯度就绪后 |
-| 更新 T1 | 融合准备、重建方向、融合写回 | 融合准备、重建方向、融合写回 |
-| 两表交接 | W/M 已在卡上 | T1 新 W/M 分块 D2H，T4 旧 W/M 分块 H2D |
-| 更新 T4 | 融合准备、重建方向、融合写回 | 融合准备、重建方向、融合写回 |
-| 主干更新前 | 无主机查表副本 | 启动 T4 回传；等完 T1 回传，按掩码刷新 T1 |
-| 下一步前向 | NPU 取 FP8 行转 BF16 | T1 已刷新；取 T4 前等完 T4 回传和刷新 |
+| 前向 | 由输入生成哈希行号，ElasticBuffer 把 BF16 表行交给模型 | 发出查询的卡知道全局行号；持有者收到路由信息。不是最终梯度清单 |
+| 一次反向 | CANN 归还本地去重行号和行梯度，框架暂存各批贡献 | 一次反向访问过的行已知。梯度累积、其他副本可能补充行 |
+| 到达更新边界 | 主机合并各批稀疏梯度，必要时归并副本；主干与表共享全局裁剪系数 | 拿到最终行号和已裁剪梯度 G |
+| 组合优化器 | 先调用主干 AdamW，再按表顺序调用稀疏优化器 | 可按最终行号读 W、M；当前没有专门的跨表预取 |
+| 每张表 | CPU 取 W、异步上传，CPU 再取 M；搬入 M、G，NPU 计算；回传 M 和选好的 BF16 W，CPU 原位写回 | 上传 W 可能与 CPU 取 M 重叠。两表共用一对主机暂存区，前一张表完成后才复用 |
 
-**为什么一个槽能同时搬入和搬出？** 每块最多 131,072 行。先回传 T1 的第 1 块；完成事件到达后，上传流才可以用相同地址接收 T4 第 1 块。此时另一条流可以回传 T1 第 2 块。相同地址按先后顺序使用，不同地址可以并行。T4 等全部块到齐才更新。只切搬运，不拆分全表阈值和列统计。[预取与交接](validation/benchmark_sinkhorn_overlap.py#L80)
+[前向与反向](https://gitcode.com/pengshihao/FSDPTurbo/blob/d4630eabec7434388f270edb9190d823ee89ddee/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py#L52) · [梯度归并与裁剪](https://gitcode.com/pengshihao/FSDPTurbo/blob/d4630eabec7434388f270edb9190d823ee89ddee/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py#L371) · [组合优化器](https://gitcode.com/pengshihao/FSDPTurbo/blob/d4630eabec7434388f270edb9190d823ee89ddee/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L163) · [实际搬运顺序](https://gitcode.com/pengshihao/FSDPTurbo/blob/d4630eabec7434388f270edb9190d823ee89ddee/fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py#L61)
 
-**为什么能跨步？** 下一步先经过 T1，较晚才查 T4。T4 回传时主干可以做 AdamW 和下一步前几层计算。进入 T4 前，前置钩子要确认该表已回传并完成刷新。计时窗口结尾没有下一步来等，也要主动排空。[等待与排空](validation/benchmark_sinkhorn_overlap.py#L56)
+## 三个可以试的预取窗口
 
-**为什么不在 T4 梯度刚到时直接更新？** 训练器可能要用主干和两张表的全部梯度算一个统一裁剪系数，或者因溢出跳过整步。提前搬入旧值不会改参数；提前写入新 M、W 则很难撤销。三方案主表使用相同的等待时机，没有执行全局裁剪。下方的 DDR 独立实验另测了两微批累积和主仓全局裁剪。查表副本只是新 W 的 BF16 展开，不是另一套独立训练的参数。
+下图中，实线表示前置条件，分叉表示允许并发。旧值读取不会推进动量、步号或修改训练状态。
 
-**容量和代价。** 每卡每表 W/M 约 3.84 GB，两表跨步移走约 7.68 GB，但更新时要搬回一张。两张 G 一直在卡上。主机还需 BF16 查表副本，W/M 与副本合计约 10.75 GB/卡。W/M 双向每步约 15.36 GB/卡。暂存槽与前向激活共存，深层模型要重新测峰。四卡 TileLang 从 B 的 735.25 ms、11.27 GB 到 C 的 932.15 ms、7.43 GB。差额还包括查表、归并、刷新和资源争用。[完整同场数据](SINKHORN_RFC_HANDOFF.md#双表整步)
+```mermaid
+flowchart TD
+    A[前向查询和反向路由] --> B[梯度累积、副本合并、全局裁剪]
+    A -. 候选行已知时可选 .-> E[提前只读旧 W、M]
+    B --> C[主干 AdamW]
+    B --> D[按最终行号准备首表]
+    E -. 核对版本与行号、补缺行 .-> D
+    C --> F[首表计算]
+    D --> F
+    D --> G[独立缓冲区准备下一表]
+    F --> H[首表回传和原位写回]
+    G --> I[下一表计算]
+    H --> I
+    I --> J[所有表提交完成后再退出优化器]
+```
 
+| 窗口 | 发起点 | 可能掩盖的工作 | 实现代价 |
+|---|---|---|---|
+| 主干 AdamW，建议先试 | 裁剪结束、主干更新提交前 | CPU 取首表，或把旧 W/M 上传到独立流 | 行号确定，无预测；先量主干时间及带宽争用，不能假设完全覆盖 |
+| 前一张表的更新 | 前一表使用独立存储后 | CPU 整理下一表，或提前搬入 | 当前共用缓存不能同时写；新增有界槽位，计算与回传仍按原顺序 |
+| 前向后段或反向 | 取得持有者本地候选行号时 | 有机会覆盖更长的主机读取与传输 | 需处理微批并集、跨副本新行、激活重算、取消和缓存失效；候选行绝不能代替最终梯度行 |
+
+先保留原提交顺序和每表六次 VP 求和，空分片贡献零。不要在后台线程擅自改变集体通信顺序。预取后遇到取消或跳步，只释放只读任务；提交后的写回必须在复用、下次查表和保存断点前完成。第一版在优化器返回前排空，暂不把写回延伸到下一步。
+
+## 谁来管理行号，谁来搬数据
+
+| 候选方式 | 操作 | 为什么值得测 | 需要额外验证 |
+|---|---|---|---|
+| 主机 CPU | 以主仓合并后的索引取 W/M，优化连续段、线程和 NUMA 亲和性，DMA 异步传输连续数据 | 接入改动小，能复用现有框架 | 读、写各自带宽、主干 CPU 线程竞争。不要把两表都放在同一暂存地址 |
+| NPU 的向量核 AIV | 读一份本地行号列表，按映射地址从 DDR 抓取 W/M 到打包区，在更新后按行回写 | 可能省掉 CPU 两次离散访存和临时拷贝 | 每行 W 512 字节、M 1,024 字节，离散 I/O 的有效带宽、设备核占用和可见性必须实测 |
+| 设备上的 AICPU | 根据有效长度和任务边界生成元数据、安排任务 | 当多表或多块的调度变复杂时，可减少读回主机判断的次数 | 元数据生成、提交和依赖开销。先与简单按行均分比较，不默认让它搬大矩阵 |
+
+**以读第 7 行为例。** 行号是本地分片内的编号，从 0 开始；W 地址为映射基址加 7 × 512 字节，M 地址为另一个映射基址加 7 × 1,024 字节。优先验证只读打包，再验证独立的回写核。两种计算后端先共用同一打包和回写层。若试验将直读与计算融合，应另列为组合方案，不能用它说明单独计算核的优势。
+
+CANN 9.3.0 训练模式的 ElasticBuffer 已经映射锁页 W，但其内部设备地址不等于可供新优化器稳定使用的公共接口。不能将普通 CPU 指针直接当作设备指针。M 由优化器单独分配，未建立同样映射。先核实映射所有权、读写支持、锁页容量和重注册条件，不重复注册 W；恢复或重分片后需重新确认地址和版本。新 W/M 写完前禁止查表、覆盖槽位或销毁映射。
+
+## 借鉴 KV 项目的设备端元数据
+
+可以用固定容量的打包区，另存有效行数、原行号、表标识、步号、分片和就绪事件。一个槽位的状态依次为：空闲 → 正在读旧值 → 可用 → 核对最终行号 → 计算 → 回写 → 空闲。若步被取消，先等只读搬运结束再回收。处理任意数量、不同尺寸和层位的表时，按依赖就绪和内存预算排队，不能绑定第 1、14 层，也不能假设两表等大。指标看最忙分片与消费者实际等待，不以搬入发起得早为目标。
+
+**显存例子。** 每卡每表 71,299 行时，INT32 行号约 0.27 MiB，额外预取一份 BF16 W 和 FP32 M 约 104.44 MiB；86,933 行约 127.34 MiB。按容量 131,072 行预留则每份上限 192 MiB。这是候选 HBM 槽位的有效载荷，和当前 CPU 暂存区的 192 MiB 上限是两笔账。未含 FP8 工作权重、梯度、掩码、通信、对齐、额外副本和激活。超容量时走完整回退路径或仅分块搬运，不能把每块当一张表独立做筛行和列归一化。
+
+**设备端元数据不等于整网不断图。** CANN 9.3.0 的底层反向算子提供定容结果及有效行数；当前 Python 封装会读取 `num_unique.item()` 再截取。主仓还要在主机合并稀疏梯度、处理副本和裁剪标量。若需消除这些同步点，要专门设计定容执行、无效位置屏蔽、超限回退和跨卡一致性。先评估局部设备化，再决定是否值得扩大改动。参考 vLLM Ascend 的 [AICPU 分工](https://github.com/vllm-project/vllm-ascend/blob/a291b650eedb3ec3ec032144eaefd114ec67620b/csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp#L1043)和[计算核读取任务边界](https://github.com/vllm-project/vllm-ascend/blob/a291b650eedb3ec3ec032144eaefd114ec67620b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch35/quant_lightning_indexer_v2_kernel_arch35.h#L388)。Sinkhorn 每行计算量接近，不必照搬变长注意力的成本模型。
+
+## 后续实验怎样决定是否接入
+
+1. 先独立回放稀疏读写。用相同的行号、W、M、G 和分片布局，分别测 CPU、映射只读、映射读写；同时测集中行、离散行、重复行合并和不均匀分片。保留 1,794、9,870、71,299、86,933 行，增加超过缓存上限的场景。
+2. 固定搬运实现，比较串行、主干窗口、跨表窗口和反向窗口。两种后端都测。记录实际等待、CPU 与 HBM 峰值、主干和通信增时、整步 P50/P95。更早发起可能拖慢主干，搬运耗时不能直接相加当作节省量。
+3. 校验空分片、显式零梯度、缺席行、累积与副本、重算、取消、不同层数与表数、断点恢复。正常步逐位比对掩码、M、W 和下一步查表；取消时不改变任何持久状态。长期质量和算子数值一致性单独评估。
 
 ## 映射 DDR：把 T4 的搬入交给向量核
 
-这是 C 双融合·卸载内部的**搬运实验**。前面的三方案主表仍用原来的跨步流水。首表预取已与反向传播重叠：在[四卡 Ascend C 主对照](validation/review-20261225-ends/ptb4.json)中，预取本身约 77 ms，计算流实际等它约 0.02 ms；两表交接约 138 ms。因此训练实验只替换交接时 T4 的搬入。T1 的预取、两张表的回传、更新核、查表和刷新时机保持一致。
-
-[MemFabric 的本地 DRAM 映射](https://gitcode.com/Ascend/memfabric_hybrid/blob/207e07494fe56e4f14f14d0da431177d4f608d11/src/acc_offload/csrc/aicore/acc_offload_local_dram_mte_entry.cpp#L18)先建池，再取设备可访问的地址。[搬运核](https://gitcode.com/Ascend/memfabric_hybrid/blob/207e07494fe56e4f14f14d0da431177d4f608d11/src/hybm/csrc/copy_extend/hybm_copy_kernel.cpp#L43)把读 UB、等读完、从 UB 写出分成独立操作。我们已有本机锁页 W/M，用 CANN 9.2.1 的 `aclrtHostRegisterV2` 和 `aclrtHostGetDevicePointer` 实现同类本机直访。**测的是这条访问路径，未调用 MemFabric 的建池或拷贝接口。** 映射只让 NPU 能寻址，数据仍要跨主机和卡之间的链路。
-
-| 读法 | T4 的 W | T4 的 M | 在 UB 做什么 |
-|---|---|---|---|
-| 原异步拷贝 | 主机 → HBM | 旧 M 从主机 → HBM | 原准备核读旧 M 和 G，算新 M 和行长度 |
-| 映射搬运 | 主机 → UB → HBM | 旧 M 从主机 → UB → HBM | 搬运核只转存，原准备核读旧 M 和 G，算新 M 和行长度 |
-| 映射读 M 并准备 | 主机 → HBM | 旧 M 从主机 → UB | 直接与 HBM 读来的 G 计算，只把新 M 和行长度写入 HBM |
-
-第三行确实在两次搬运之间做了计算。每个向量核拿到 16 行旧 M，等 MTE2 读完，调用与当前准备核相同的 `prepareVF`，等计算完再让 MTE3 写出。后面五轮和最后写回都需要新 M，所以让新 M 留在 HBM；没有每轮回主机读 M。T4 全片就绪后才能开始筛行。第三行只在独立核实验中验证。[两个实验核](validation/sinkhorn_mapped.asc)
-
-### 单独读取与双向交接
-
-每卡 3,000,320 × 256，稠密 G，M 为 3.072 GB，W 为 0.768 GB。单位 ms；为排除分配差异，独立搬运实验的三列共用同一批已注册的主机张量；后面的训练对照只有映射版注册。每档预热 3 次，轮换顺序测 18 次，每次先取最慢卡，再取中位数。两表交接包含 T1 的 W/M 和掩码回传、T4 的 W/M 搬入、T4 的准备核，不包括后续归一化。原版和映射版都等 T1 对应块回传完成才覆盖，分块均为 131,072 行。裸搬运核内部用两块 64 KiB UB 缓冲。表中不含一次性注册；同组四卡每进程注册 W/M 耗时 235～281 ms，按常驻主机存储复用。
-
-| 计时范围 | 原异步拷贝 | 映射搬运 | 映射读 M 并准备 |
-|---|---:|---:|---:|
-| [单卡，只读 M](validation/review-20261225-ddr/load1.json) | 61.02 | 64.45 | — |
-| 单卡，读 M 并准备 | 63.88 | 67.27 | 64.46 |
-| [四卡，只读 M](validation/review-20261225-ddr/load4.json) | 64.96 | 64.50 | — |
-| 四卡，读 M 并准备 | 68.23 | 67.32 | 64.48 |
-| 单卡，交接并准备 | 87.38 | 85.41 | 83.79 |
-| [双卡，交接并准备](validation/review-20261225-ddr/load2.json) | 99.09 | 85.59 | 86.66 |
-| 四卡，交接并准备，0/1/2/3 | 140.36 | 130.45 | 130.27 |
-| [四卡，交接并准备，3/5/6/7](validation/review-20261225-ddr/load4_split.json) | 104.22 | 92.67 | 94.61 |
-
-单向读不稳定提速。交接时有两路同时搬，映射读改用向量核的搬运单元，回传仍走原来的下载流。**同组四卡只改搬运就少 9.91 ms，两种映射路径只相差 0.19 ms**，另一组四卡反而慢。第三行还改变了 W 的搬入方式，不能把两者的全部差额单独归因于融合。两组四卡的主机内存亲和性不同，只在每行内比较。
-
-### 六层双表：只替换 T4 的搬入
-
-四卡 0～3，Ascend C，两张表每卡各 3,000,320 行。这里每步的 4 条序列拆成两个微批，每个微批 2 条、各 128 个预测目标；两次反向后才允许一次优化器更新。**每步的前向、反向调用次数和裁剪路径都与主表不同，不能拿本表与前面的 936.37 ms 直接相减。** 两轮各自重新构建相同初态，预热 6 步，连续计时 30 步，末步排空。下面的交接仅计 T1 回传至 T4 到齐，不含 T4 的准备核。末表等待指下一次前向读 T4 前，等上一步回传完成的时间；它与交接发生在不同位置。
-
-| 训练窗口 | T4 搬入 | 交接 P50 ms | 末表等待 P50 ms | 整步均值 ms | 单卡张量峰值 GB |
-|---|---|---:|---:|---:|---:|
-| [先测原异步拷贝](validation/review-20261225-ddr/paired4.json) | 原异步拷贝 | 137.64 | 26.07 | 1624.08 | 7.323 |
-| 同一轮 | 映射搬运 | 129.23 | 36.73 | 1607.80 | 7.323 |
-| [先测映射搬运](validation/review-20261225-ddr/reverse4.json) | 原异步拷贝 | 137.71 | 28.82 | 1617.37 | 7.323 |
-| 同一轮 | 映射搬运 | 129.14 | 35.23 | 1615.60 | 7.323 |
-
-**结论：保留映射搬运实验，默认仍用原异步拷贝。** 交接 P50 两轮分别少 8.41 和 8.56 ms，但末表等待变长。整步均值分别少 16.27 ms（1.00%）和 1.77 ms（0.11%），不能承诺稳定的整步加速。各段取最慢卡再取中位数，整步取最慢卡的窗口总时间除以 30，不能把各段差值直接相加。以上差值均按未舍入样本计算。首轮未观察到同卡其他进程，第二轮测试原异步拷贝时观察到同卡进程，两轮不合并。映射没有取消 HBM 中的一张表暂存槽，也没有减少跨主机链路的字节数。
-
-### 框架边界
-
-1. [主仓训练器](https://gitcode.com/Ascend/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/training/trainer.py#L275)在微批累积边界执行优化器步骤。允许先搬**只读旧值**，但预取本身不能写入新 W/M、改变步数或清空梯度。原型在前向之后只预取 T1；映射搬运只在已进入优化器、T1 已经更新之后读取 T4。
-2. [独立训练驱动](validation/benchmark_sinkhorn_mapped_ptb.py#L46)把主干的复制梯度和路由到表持有者的梯度各平均一次，调用主仓 `clip_grad_norm`。实际走 [HostOffloadEngram 的全局裁剪](https://gitcode.com/Ascend/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py#L496)，用同一个系数缩放主干与两张表，再把表梯度填到 G。30 个计时步有 13 步实际触发，36 步最大裁剪前范数为 1.4623。两组都先更新主干，再按 T1、T4 顺序更新两张表；每表仍做 1 次筛行和 5 次列统计的跨卡求和。
-3. 沿用相同的分片、上传和下载流、槽位释放事件、T4 查表前等待以及排空规则。两轮四个窗口的逐步全局平均 loss、记录的裁剪前范数、末步主干参数和分片 W/M/掩码摘要、排空后的 BF16 查表副本摘要一致。每个窗口另逐元素校验副本等于 FP8 W 的解码值。计时外模拟预取后取消，W/M 和副本摘要不变；再用合成梯度强制两表连续更新两次，确认同一映射重复使用也能看到新值。
-4. **这里验证的是两种搬入路径的等价性。** 主仓仍用自己的 [EngramOptimizer](https://gitcode.com/Ascend/FSDPTurbo/blob/9b22bb4e929ba85b53a7713181630e83a61058fa/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L560)。没有替换它的参数组、学习率调度、状态或保存格式。主仓接入还须覆盖多副本及不等长分片、真正的溢出跳步、训练器保存和恢复、异常中断、主机存储重分配后重新映射。预取后取消不等于通过框架的全部跳步和恢复测试。
-
-### 复现实验
-
-沿用[隔离环境和设备规则](SINKHORN_RFC_HANDOFF.md#复现环境与命令)，CANN 9.2.1，950DT。另编实验库，不替换默认库。注册一次，使用结束后等设备读完再解除注册；映射或对齐失败时报错，不静默切换路径。`load_m` 只读 M，`load_prepare` 再含准备，`exchange_prepare` 包含双向交接及准备；`dma/copy/fused` 对应上表三列。
-
-```bash
-export ENGRAM_ASCENDC_LIB="$OUT/mapped.so"
-bisheng -O2 -fPIC -std=c++20 -mllvm -cce-aicore-dcpreload-args=false --npu-arch=dav-3510 \
-  -shared validation/sinkhorn_mapped.asc -o "$ENGRAM_ASCENDC_LIB" -lascendcl
-# 在获准使用的 1、2 或 4 张设备上，将 P 设为对应卡数
-P=4
-torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_mapped.py \
-  --output "$OUT/load$P.json"
-# 两轮四卡训练，第二轮仅交换两种搬运的运行先后
-torchrun --standalone --nproc-per-node=4 validation/benchmark_sinkhorn_mapped_ptb.py \
-  --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" --output "$OUT/paired4.json"
-torchrun --standalone --nproc-per-node=4 validation/benchmark_sinkhorn_mapped_ptb.py \
-  --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" --reverse --output "$OUT/reverse4.json"
-```
-
-[独立搬运驱动](validation/benchmark_sinkhorn_mapped.py) · [六层双表驱动](validation/benchmark_sinkhorn_mapped_ptb.py) · [原始样本](validation/review-20261225-ddr) · [离线校验](validation/verify_sinkhorn_review.py)
+这是旧的**稠密模拟**历史入口。两轮整步只分别少约 1.00% 和 0.11%；当时测试的是连续整片读取，不回答当前离散行读写是否有效。[旧时间线与完整对照](https://github.com/MadRose-P/engram/blob/78d6ab201cab2d6f252c2b21ff98ea2ea4b6dad0/SINKHORN_OVERLAP.md#映射-ddr把-t4-的搬入交给向量核) · [原始记录](validation/review-20261225-ddr)。

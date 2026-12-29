@@ -1,0 +1,41 @@
+--- ordered.asc
++++ pipeline.asc
+@@ -327,16 +327,26 @@
+         asc_sync_wait(PIPE_MTE3, PIPE_MTE2, batchId);
+         loadGM(batch->r, r + start, count);
+-        for (int i = 0; i < count; i += Tile) {
+-            int length = count - i < Tile ? count - i : Tile;
+-            auto row = slots + ((i / Tile) & 3);
+-            auto id = static_cast<event_t>((i / Tile) & 3);
+-            long off = (long)(start + i) * D;
+-            asc_sync_wait(PIPE_V, PIPE_MTE2, id);
+-            loadGM(row->g, g + off, length * D);
+-            loadGM(row->m, m + off, length * D);
+-            asc_sync_notify(PIPE_MTE2, PIPE_V, id);
+-            asc_sync_wait(PIPE_MTE2, PIPE_V, id);
+-            balanceVF(row->g, row->m, batch->r + i, col, batch->norms + i, acc, work, length);
+-            asc_sync_notify(PIPE_V, PIPE_MTE2, id);
++        const int tiles = (count + Tile - 1) / Tile;
++        for (int t = 0; t < tiles + 3; ++t) {
++            if (t < tiles) {
++                const int i = t * Tile;
++                const int length = count - i < Tile ? count - i : Tile;
++                auto row = slots + (t & 3);
++                auto id = static_cast<event_t>(t & 3);
++                long off = (long)(start + i) * D;
++                asc_sync_wait(PIPE_V, PIPE_MTE2, id);
++                loadGM(row->g, g + off, length * D);
++                loadGM(row->m, m + off, length * D);
++                asc_sync_notify(PIPE_MTE2, PIPE_V, id);
++            }
++            if (t >= 3) {
++                const int i = (t - 3) * Tile;
++                const int length = count - i < Tile ? count - i : Tile;
++                auto row = slots + ((t - 3) & 3);
++                auto id = static_cast<event_t>((t - 3) & 3);
++                asc_sync_wait(PIPE_MTE2, PIPE_V, id);
++                balanceVF(row->g, row->m, batch->r + i, col, batch->norms + i, acc, work, length);
++                asc_sync_notify(PIPE_V, PIPE_MTE2, id);
++            }
+         }
+         asc_sync_notify(PIPE_V, PIPE_MTE3, batchId);

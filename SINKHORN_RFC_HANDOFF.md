@@ -186,6 +186,81 @@ torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_overla
 
 ### Fork 四卡卸载对照
 
+#### 动态分核对照
+
+**只改变 Ascend C 的归一化核，框架卸载路径不变。** 采用[保序动态分核](SINKHORN_FUSED_IMPLEMENTATION.md#动态分核16-行和-256-行分别管什么)：仍按 256 行划批，启动核数取 64 与批数的较小值。卡内汇总只读这些核的部分和，不改非空行之间的 FP32 加法顺序。与[原版 d4630ea](https://gitcode.com/pengshihao/FSDPTurbo/commit/d4630eabec7434388f270edb9190d823ee89ddee)相比，[当前 Fork 3eace2c](https://gitcode.com/pengshihao/FSDPTurbo/commit/3eace2c7fc1a677d7a74b71a14ee76281dcd57a7)只改了设备核启动和特性说明。下面均为单表；看本次新增收益要对比后两列，看整个双融合实现的优势才对比首尾两列。
+
+**单轮本地归一化。** 把一轮行归一化及卡内列归约的两个设备核放进独立测试图。官方核直接用 DeepSeek 原始的 step 和 step_reduce，读取已准备的 A；两版 Ascend C 从 G 和新 M 重建 A。共同预分配缓冲区。每张图内连续执行 20 份相同输入，用独立行系数，NPU Event 总时长除以 20。这里没有全局筛行、跨卡求和、列系数更新、准备或最终写回。为避免主机逐次发起主导微秒计时，仅微基准进程用 `TASK_QUEUE_ENABLE=1`，不修改训练配置。
+
+[第一轮](validation/review-20261229-balance/ordered_local.json)，单位 µs，每格为 P50 / P95，末列按 P50 算。
+
+| 每卡行数 | 官方核 TileLang | 双融合 Ascend C 原版 | 双融合 Ascend C 保序动态 | 比官方少 / 比原版少 |
+|---:|---:|---:|---:|---:|
+| 1,794 | 30.82 / 31.15 | 10.54 / 10.94 | 9.36 / 9.61 | 69.6% / 11.2% |
+| 9,870 | 30.93 / 31.34 | 10.62 / 11.06 | 10.08 / 104.45 | 67.4% / 5.0% |
+| 71,299 | 180.57 / 180.86 | 36.11 / 97.86 | 36.15 / 73.23 | 80.0% / −0.1% |
+| 86,933 | 215.23 / 215.64 | 43.07 / 118.38 | 43.04 / 74.91 | 80.0% / 0.1% |
+
+1,794 行时只需 8 个核，9,870 行时只需 39 个核。这两档减少了空核和无效归约。大档仍用全部 64 核，和原版是同一个分工，约 80% 的局部降幅来自既有双融合实现，不能归给本次分核。9,870 行的动态版有两次长尾，不能声称每档 P95 都优于官方。
+
+[第二轮换种子复测](validation/review-20261229-balance/ordered_repeat.json)，按行数从小到大，保序版 P50 分别为 9.34、10.03、36.08、43.01 µs；P95 分别为 9.51、109.41、120.99、135.00 µs。9,870 行档长尾再次出现，原因未定位；同档官方核 P95 为 30.99 µs。单轮是图内重复执行的平均时间，不能乘 5 代替训练中的五轮耗时。
+
+**完整设备更新。** [原训练队列模式的独立回放](validation/review-20261229-balance/ordered_device.json)，单位 ms，每格 P50 / P95。W、M、G 已在 HBM。主机墙钟从发起更新到设备完成，含准备、筛行、五轮归一化、最后归一化及写回、六次跨卡求和及等待。官方路径包括适配的行范数和更新核，使用相同阈值、列保护与学习率。这里没有 CPU 稀疏行提取、回传或主干训练。
+
+| 每卡行数 | 官方核 TileLang | 双融合 Ascend C 原版 | 双融合 Ascend C 保序动态 | 保序动态比官方 P50 少 |
+|---|---:|---:|---:|---:|
+| 1,794 | 2.625 / 3.554 | 2.459 / 3.231 | 2.450 / 3.310 | 6.68% |
+| 9,870 | 2.481 / 3.087 | 2.321 / 3.027 | 2.299 / 3.226 | 7.34% |
+| 71,299 | 2.713 / 3.555 | 2.451 / 3.169 | 2.414 / 3.299 | 11.04% |
+| 86,933 | 2.738 / 3.121 | 2.464 / 3.274 | 2.454 / 3.498 | 10.38% |
+
+保序动态比双融合原版的完整设备 P50 仅少 0.38%～1.51%，小于部分档位的波动，不据此承诺整网收益。9,870、86,933 行时完整设备 P95 也高于官方。主张限于四档本地归一化及完整设备更新的中位数。此前 130.29 ms 是 d4630ea 的训练步，不能据此推算新版本每步快了多少。
+
+**测量与精度。** 四卡 0–3 同行数合成输入，保留显式零行、未过筛行和全零列，轮换三种实现全部六种顺序。局部图预热 3 次，完整调用预热 6 次；每组各取 36 个样本，每轮先取四卡最大，再取中位数和按升序第 35 项。性能窗口未观察到其他同卡进程，轮询无法排除短时干扰。[检测到同卡进程的记录](validation/review-20261229-balance/ordered_contended.json)只核验精度。
+
+保序版对照五轮 r、c 和跨卡列平方和的最大相对差均为 0，最终 FP8 W、FP32 M 和过筛掩码逐位一致。另测 14 组空分片和尾块边界、3 档步长 × 4 档行数。在 [Fork 四卡六层双表 180 步校验](validation/review-20261229-balance/ordered_shadow.json)中，按同一份裁剪后梯度独立复算，1,440 次 BF16 查表权重及 FP32 动量检查均逐位一致。该组末步 loss 为 6.146939，含额外参考计算，只验精度。
+
+**为什么放弃均分 16 行块？** [实测](validation/review-20261229-balance/uniform_local.json) 1,794 行时，给全部 64 个核分任务只需 5.39 µs；71,299 行时为 31.41 µs。代价是重新分组改变 FP32 的加法顺序。[这一版 180 步真实梯度](validation/review-20261229-balance/uniform_shadow.json)的 1,440 次校验都通过，[另一组随机输入](validation/review-20261229-balance/uniform_device.json)也通过，但不能保证所有输入逐位一致。
+
+种子 2847、每卡 71,299 行时，在 73,010,176 个 FP8 元素中有 **1 个不同**。位置为卡 0 打包行 10108、第 27 列（均从 0 编号）。复现时使用同一份 A 和同一个 DeepSeek finalize、同一个权重适配核，只替换五轮归一化后得到的缩放系数，即可重现差异。[复现脚本](validation/check_balance_rounding.py) · [该元素的原始记录](validation/review-20261229-balance/rounding.json)
+
+| 来源 | 最终列系数 c | 方向分量 | FP32 更新值（主机复算） | 实际 FP8 写回 |
+|---|---:|---:|---:|---:|
+| 官方核 | 2.414915734 × 10⁻⁸ | 3.255206585 | −0.014648436569 | −0.013671875 |
+| 均分 16 行块 | 2.414916089 × 10⁻⁸ | 3.255207062 | −0.014648437500 | −0.015625 |
+
+两个 FP8 数的中点是 −0.0146484375。约 9.31 × 10⁻¹⁰ 的 FP32 差别导致一次相邻档位差异，动量和掩码没有差异。保序动态版在相同种子、相同行数下消除了这个反例。[保序加核内预取的对照](validation/review-20261229-balance/pipeline_local.json)在 1,794 行下是 9.34 µs，和简版 9.36 µs 接近，不为此增加设备流水代码。
+
+**可回溯性。** [设备对照驱动](validation/benchmark_dynamic_balance.py) · [离线复核](validation/verify_dynamic_balance.py) · [开发规范自检](validation/review-20261229-balance/guide.md)。实验归档中的 `official`、`ref256`、`candidate_run` 依次表示官方核、原版和文件名指示的候选核。两种未采用的实现只保留为实验差分：[均分版](validation/review-20261229-balance/uniform.patch)、[保序加核内预取](validation/review-20261229-balance/pipeline.patch)。不在产品中添加开关。
+
+**怎样复现。** 使用 [FSDPTurbo 训练环境](#复现四卡)的 CANN 9.3.0、PyTorch 2.10.0、TileKernels 370fc7f。先在本仓根目录生成两个独立实验库。正式实现不设分核开关，旧版取自本仓 78d6ab2；两版都走同一启动包装。每次在获准独占的四张卡上执行，路径不得已有同名结果。设置 `FSDP_SRC` 为 Fork 3eace2c。以下命令不包含调度器前缀。
+
+```bash
+export PYTHONPATH="$FSDP_SRC:$TILEKERNELS_ROOT:$PYTHONPATH"
+export TILELANG_DEFAULT_TARGET=ascend HCCL_ALGO='reducescatter:sole{mesh}'
+git show 78d6ab2:validation/sinkhorn_ascendc.asc > "$OUT/ref256.asc"
+bisheng -O2 -fPIC -std=c++20 -mllvm -cce-aicore-dcpreload-args=false --npu-arch=dav-3510 -shared "$OUT/ref256.asc" -o "$OUT/ref256.so" -lascendcl
+python validation/sinkhorn_ascendc.py "$OUT/equal16.so"
+bench() {
+    torchrun --standalone --nproc-per-node=4 validation/benchmark_dynamic_balance.py \
+      --baseline "$OUT/ref256.so" --candidate "$OUT/equal16.so" "$@"
+}
+TASK_QUEUE_ENABLE=1 bench --seed 2847 --output "$OUT/local.json"
+TASK_QUEUE_ENABLE=2 bench --seed 3171 --output "$OUT/device.json"
+TASK_QUEUE_ENABLE=1 bench --seed 8137 --output "$OUT/repeat.json"
+TASK_QUEUE_ENABLE=2 torchrun --standalone --nproc-per-node=4 validation/benchmark_fsdp_a5_trainer.py \
+    --ptb "$PTB_DATA" --checkpoint "$DS_CHECKPOINT" --steps 180 --sinkhorn --shadow --output "$OUT/ordered_shadow.json"
+# 可选：只在输出目录重建均分候选，复现舍入反例
+patch -o "$OUT/uniform.asc" validation/sinkhorn_ascendc.asc < validation/review-20261229-balance/uniform.patch
+bisheng -O2 -fPIC -std=c++20 -mllvm -cce-aicore-dcpreload-args=false --npu-arch=dav-3510 -shared "$OUT/uniform.asc" -o "$OUT/uniform.so" -lascendcl
+TASK_QUEUE_ENABLE=1 torchrun --standalone --nproc-per-node=4 validation/check_balance_rounding.py \
+    --candidate "$OUT/uniform.so" --output "$OUT/rounding.json"
+# 离线重算仓内归档
+python3 -B validation/verify_dynamic_balance.py
+```
+
+#### 稀疏选行基线（动态分核前）
+
 **2026-12-29 · 本步稀疏更新。** FSDPTurbo 的三组实现都只取合并后的本步梯度行号。此前命中过、本步没有梯度记录的行，W 和 M 原样保留，不给 A 补一行由旧动量产生的方向。行号存在但梯度全零，仍更新 M 并筛行。稀疏的是本步的计算、搬运和写回，CPU 仍保存完整动量。此处与主仓 ActiveRowAdam 对齐的是选行规则。DeepSeek 公开核无法确认其训练端如何处理缺席行。
 
 **测什么。** 同一批四卡 0–3，FSDPTurbo 的 DeepseekV41Trainer，PTB 六层双表缩比训练，层索引 1、4，表初始化取自 DeepSeek-V4.1-Flash-1017 的第 1、14 层切片。每卡每表 3,000,320 个物理行，宽 256，每步共 2,048 个预测目标。主干 AdamW、ElasticBuffer、全局梯度裁剪（1.0）、调度和 FSDP/EP/VP=4 不变。相同种子 1541，独立启动，均用 180 步余弦调度。旧规则从 19ea76a 独立检出重跑；不可与 36 步调度逐步相减。

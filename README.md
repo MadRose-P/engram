@@ -1,5 +1,7 @@
 # Engram · SinkhornMomentum
 
+**[动态分核实测](SINKHORN_RFC_HANDOFF.md#动态分核对照)**：相对官方 TileLang，四档负载下双融合 Ascend C 的单轮归一化 P50 降低 67%～80%，含六次跨卡求和的完整设备更新 P50 降低 6.68%～11.04%。[分核方法与舍入反例](SINKHORN_FUSED_IMPLEMENTATION.md#动态分核16-行和-256-行分别管什么) · [后续框架流水设计](SINKHORN_OVERLAP.md)。下方训练步时间来自动态分核前。
+
 **2026-12-29 · [FSDPTurbo 四卡稀疏更新](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：只取本步梯度行；缺席行冻结，显式零梯度仍计算。六层双表跑 180 步，双融合·卸载均步 **130.29 ms**。对主仓 ActiveRowAdam 两次独立训练，loss 最大绝对差分别为 0.01091、0.01478。同一份梯度下，Ascend C 与官方 TileLang 核的 1,440 次表更新逐位一致。[框架双列图与第 7 行示例](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [离线复核](validation/verify_sparse_training.py)
 
 [稀疏更新分段与全尺寸推算](SINKHORN_RFC_HANDOFF.md#稀疏分段与全尺寸推算)：按 V4.1-Flash 的真实哈希布局估算，8 × 4,096 个文本位置平均每卡每表约 7.13 万行。四卡回放这一行数，CPU 取行和写回约占分段总时间的 69%。
@@ -40,7 +42,7 @@ B、C 的两种后端在中间五轮都每次搬入 16 行 G 和新 M，四级�
 
 1. [跟着第 7 行走完一次训练](SINKHORN_WALKTHROUGH.md)：从 Attention 到查表、反向、梯度归并、裁剪与动量。补充：[模型图解](ENGRAM_EXPLAINED.md)。
 2. [手算一张三行两列的表](SINKHORN_MOMENTUM.md#3-用一张三行两列的表走完一步) → [左右两列对照实现](SINKHORN_FUSED_IMPLEMENTATION.md)：分清官方核、项目适配和双融合。
-3. [1/2/4 卡、激活行和两种后端](SINKHORN_RFC_HANDOFF.md) · [为什么 FP8 可能没变](SINKHORN_PRECISION.md) · [跨步流水和 DDR 直读实验](SINKHORN_OVERLAP.md)。
+3. [1/2/4 卡、激活行和两种后端](SINKHORN_RFC_HANDOFF.md) · [为什么 FP8 可能没变](SINKHORN_PRECISION.md) · [框架侧预取与 DDR 直读设计](SINKHORN_OVERLAP.md)。
 4. [讲稿和追问](SINKHORN_BRIEFING.md) → [RFC](RFC_SINKHORN_MOMENTUM.md)：准备评审。查旧口径见[版本记录](HISTORY.md)。
 
 ## 实现入口
