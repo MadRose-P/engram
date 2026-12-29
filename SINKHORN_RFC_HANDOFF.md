@@ -5,7 +5,7 @@
 | 阅读入口 | 谁执行训练步 | 四卡结果怎么看 |
 |---|---|---|
 | [第一阶段：模拟测试](#第一阶段模拟测试) | 项目自写训练循环，复用模型代码 | 比较计算核和放置方式。双融合·不卸载 734.05 ms，双融合·卸载 936.37 ms（均为 Ascend C） |
-| [第二阶段：接入 FSDPTurbo](#第二阶段接入-fsdpturbo) | 主仓训练器负责反向、裁剪和更新 | 比较卸载适配。双融合·卸载从 192.05 降至 166.00 ms；主仓 ActiveRowAdam 基线为 124.86 ms |
+| [第二阶段：接入 FSDPTurbo](#第二阶段接入-fsdpturbo) | 主仓训练器负责反向、裁剪和更新 | 本步稀疏更新，双融合·卸载 130.29 ms/步；180 步对主仓 Adam 两次训练的 loss 最大绝对差分别为 0.01091、0.01478 |
 
 ## 第一阶段：模拟测试
 
@@ -180,11 +180,78 @@ torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_overla
 
 ## 第二阶段：接入 FSDPTurbo
 
-[框架双列图](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [四卡主对照](#fork-四卡卸载对照) · [逐步精度与裁剪](#逐步精度与裁剪) · [优化前的分段回放](#固定输入开销在哪里) · [接入复现](#复现四卡) · [八卡进度](#八卡训练进度)
+[框架双列图](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [四卡主对照](#fork-四卡卸载对照) · [逐步精度与裁剪](#逐步精度与裁剪) · [优化前的分段回放](#固定输入开销在哪里) · [接入复现](#小表验证和复现) · [八卡进度](#八卡训练进度)
 
-本阶段看的是 **FSDPTurbo 训练器中的表更新**。查表和反向使用 ElasticBuffer，全局梯度裁剪后才更新。两种 Sinkhorn 后端都只打包本步和历史命中行的并集。四卡是缩比训练，八卡的两套配置另列启动状态。单表回放仅用于定位瓶颈，不是训练步。
+本阶段看的是 **FSDPTurbo 训练器中的表更新**。查表和反向使用 ElasticBuffer，全局梯度裁剪后才更新。两种 Sinkhorn 后端使用相同的本步梯度行。四卡是缩比训练，八卡的两套配置另列启动状态。单表回放仅用于定位瓶颈，不是训练步。
 
 ### Fork 四卡卸载对照
+
+**2026-12-29 · 本步稀疏更新。** FSDPTurbo 的三组实现都只取合并后的本步梯度行号。此前命中过、本步没有梯度记录的行，W 和 M 原样保留，不给 A 补一行由旧动量产生的方向。行号存在但梯度全零，仍更新 M 并筛行。稀疏的是本步的计算、搬运和写回，CPU 仍保存完整动量。此处与主仓 ActiveRowAdam 对齐的是选行规则。DeepSeek 公开核无法确认其训练端如何处理缺席行。
+
+**测什么。** 同一批四卡 0–3，FSDPTurbo 的 DeepseekV41Trainer，PTB 六层双表缩比训练，层索引 1、4，表初始化取自 DeepSeek-V4.1-Flash-1017 的第 1、14 层切片。每卡每表 3,000,320 个物理行，宽 256，每步共 2,048 个预测目标。主干 AdamW、ElasticBuffer、全局梯度裁剪（1.0）、调度和 FSDP/EP/VP=4 不变。相同种子 1541，独立启动，均用 180 步余弦调度。旧规则从 19ea76a 独立检出重跑；不可与 36 步调度逐步相减。
+
+#### 逐步精度与裁剪
+
+以[双融合·卸载 Ascend C](validation/review-20261229-sparse/sparseAC.json)第一次训练为参照。180 步都计入 loss；每步取两个日志里同一步的 loss 相减再取绝对值。四卡记录的是相同的全局 loss，只计一次。参照末步 6.156468，46 步触发裁剪。
+
+| 独立训练对照 | 平均绝对差 | 最大绝对差（步号） | 末步 loss | 末步绝对差 | 裁剪步数 |
+|---|---:|---:|---:|---:|---:|
+| [主仓·卸载 ActiveRowAdam](validation/review-20261229-sparse/sparseAdam.json) | 0.003245 | 0.010910（42） | 6.152027 | 0.004442 | 46 |
+| [官方核·卸载 TileLang，同样稀疏选行](validation/review-20261229-sparse/sparseDS.json) | 0.004207 | 0.015403（75） | 6.151322 | 0.005146 | 44 |
+| [双融合·卸载 Ascend C，旧版历史行补零](validation/review-20261229-sparse/origHistory.json) | 0.002593 | 0.012879（38） | 6.155911 | 0.000557 | 45 |
+| [双融合·卸载 Ascend C，同版本复跑](validation/review-20261229-sparse/sparseRepeat.json) | 0.003762 | 0.014696（75） | 6.151094 | 0.005374 | 48 |
+| [主仓·卸载 ActiveRowAdam，复跑](validation/review-20261229-sparse/sparseAdamRetry.json) | 0.002785 | 0.014782（81） | 6.152802 | 0.003667 | 49 |
+
+**为什么不能把它当作算子误差？** 主仓没有开启确定性训练。参照组在第 30 步出现一次裁剪前全局梯度范数 15.6632，官方核组同一步为 0.9942，随后两组训练轨迹明显拉开。同一 Ascend C 版本复跑没有复现该尖峰，两次训练的 loss 最大差也达到 0.014696，同样出现在第 75 步。跨后端差异与这次同后端波动在同一量级。 这里只能说明本次短跑的差异尺度，不能归因于某个核、证明长期收敛相同，或沿用此前 36 步的最大差当容差。
+
+**同一份梯度，算子是否一致？** [单独的校验组](validation/review-20261229-sparse/sparseShadow.json)从训练器取同一份全局裁剪后的稀疏梯度。在另一份权重和动量上用 DeepSeek 四类 TileLang 核及两处适配复算，不把参考值写回训练。每步比较所有曾出现的行，包括本步缺席的历史行。180 步 × 4 卡 × 2 表 = **1,440 次**，BF16 权重与 FP32 动量逐位一致。这里的历史集合只用于检查。校验组额外执行参考计算，不能用于计时。
+
+**稀疏到什么程度？** 下表是四卡两表相加后的行数；同一表内的重复行号已合并。下游筛行看 A 的长度，和有无梯度记录是两次判断。历史并集由校验组跟踪，末步与旧版实际保存的行标记总数一致。
+
+| 步号 | 本步打包 | 其中过筛 | 历史并集（旧规则打包） |
+|---:|---:|---:|---:|
+| 1 | 14,439 | 14,319 | 14,439 |
+| 36 | 13,915 | 13,847 | 407,516 |
+| 180 | 13,899 | 13,844 | 1,589,718 |
+
+前 36 步平均 14,327 行，末 36 步平均 14,349 行。第 180 步只需处理旧版的 **0.87%**。校验组累计观察到 18,632 行次在转为 BF16 后梯度全零，这些行都有梯度记录，仍进入更新。这里没有据此推断它们在 FP32 下原本就为零，也没有把过筛数当作权重位模式发生变化的行数。
+
+**计时只取未观察到同卡进程的窗口。** 预热 6 步，后 174 步取最慢卡总墙钟除以 174；双表更新每步取最慢卡再取中位数。单卡峰值为 PyTorch 已分配张量的最大值，不含 Host 表和主机动量。
+
+| 方案 | 均步 ms | 双表更新 P50 ms | 单卡峰值 GB |
+|---|---:|---:|---:|
+| 双融合·卸载 Ascend C | 130.29 | 13.61 | 0.301 |
+| 官方核·卸载 TileLang | 131.88 | 13.85 | 0.301 |
+| 主仓·卸载 ActiveRowAdam，复跑 | 123.88 | 6.05 | 0.301 |
+
+[窗口记录](validation/review-20261229-sparse/windows.json)中，主仓 Adam 首轮、Ascend C 复跑和旧版历史行补零均在计时中观察到同卡进程，只用其 loss，不能据此报告加速比。双融合比这次主仓复跑多 6.41 ms/步（5.17%）。轮询不能排除短时干扰。两个核的单次均步相差 1.59 ms，不据此断言性能排名。
+
+#### 小表验证和复现
+
+- [CPU 四进程](validation/review-20261229-sparse/cpuEdges.json)：4,097 行/分片，6 步 × 4 分片。全表参考把缺席行的 G 和临时 M 设零，只把当前行的 M 写回持久状态。24 次全表 W、M 逐位一致，覆盖单分片无梯度、重复梯度相抵、空稀疏张量、未过筛行和断点恢复。
+- [CPU 固定输入小模型](validation/review-20261229-sparse/cpuLoss.json)：2,048 行、256 列、64 类的查表分类任务，180 步，稀疏打包与全表显式掩码逐步 loss 和梯度范数相同，执行时也核对最终 W、M。此例中旧版和新版的 loss 也相同，不能只用 loss 判断历史行是否被冻结。这个小模型不用于评价 PTB 训练质量。
+- Fork `d4630ea` 的 5 项 CPU 单测通过，涵盖显式零、缺席、再命中、逻辑分母、暂存区上限和断点。首轮 Ascend C 的 JSON 记录的是提交前 HEAD 19ea76a，优化器源文件 SHA-256 与 d4630ea 一致。原始记录保留版本号和文件摘要供核查。
+
+[训练驱动](validation/benchmark_fsdp_a5_trainer.py) · [逐步参考](validation/verify_host_sinkhorn_update.py) · [CPU 小模型](validation/verify_sparse_loss_cpu.py) · [离线复核](validation/verify_sparse_training.py) · [开发规范自检](validation/review-20261229-sparse/guide.md)
+
+按下方[四卡环境](#复现四卡)准备依赖与 `run_ptb`，本轮 `FSDP_SRC` 用 d4630ea，`FSDP_BASE` 用独立检出的 19ea76a。按机器规则取得同一组四卡，使用新的输出目录。两次独立复跑沿用相同命令，另取文件名。
+
+```bash
+run_ptb --steps 180 --sinkhorn --output "$OUT/sparseAC.json"
+run_ptb --steps 180 --sinkhorn --sinkhorn-backend tilelang --output "$OUT/sparseDS.json"
+run_ptb --steps 180 --output "$OUT/sparseAdam.json"
+PYTHONPATH="$FSDP_BASE:$PYTHONPATH" run_ptb --steps 180 --sinkhorn --output "$OUT/origHistory.json"
+run_ptb --steps 180 --sinkhorn --shadow --output "$OUT/sparseShadow.json"
+# CPU 环境：仅需当前 Fork，使用 Gloo
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 torchrun --standalone --nproc-per-node=4 validation/verify_host_sinkhorn_update.py --cpu --output "$OUT/cpuEdges.json"
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 torchrun --standalone --nproc-per-node=1 validation/verify_sparse_loss_cpu.py --output "$OUT/cpuLoss.json"
+# 对仓内归档重算，不加载 PyTorch
+python3 -B validation/verify_sparse_training.py
+```
+
+### 历史对照：12 月 28 日的主机暂存优化
+
+以下 36 步记录对比的是**都处理历史行**时的主机适配。下文“新版”限指当日的 19ea76a，不是当前的本步稀疏更新。复现这组实验的驱动和校验脚本请用本仓 `db1ef2c`。
 
 **2026-12-28，六层双表，四卡 0–3。** 双融合·卸载的均步从 192.05 降到 **166.00 ms**，节省 26.05 ms（13.56%）；双表更新中位数从 72.34 降到 **45.94 ms**（36.49%）。同一套改动让官方核·卸载的均步也下降了 13.14%。新版双融合仍比主仓·卸载 ActiveRowAdam 多 41.14 ms/步。两种优化器的更新规则不同。
 
@@ -220,7 +287,7 @@ torchrun --standalone --nproc-per-node="$P" validation/benchmark_sinkhorn_overla
 | 双融合·卸载，旧版适配 | 46.48 | 71.70 | 97.52 |
 | 双融合·卸载，新版适配 | 32.11 | 46.91 | 63.13 |
 
-#### 逐步精度与裁剪
+#### 12 月 28 日的逐步精度与裁剪
 
 **同梯度校验。** [独立校验组](validation/review-20261228-staging/verifyV1.json)从主仓表优化器接收已经过全局裁剪的稀疏梯度，用旧 CPU 打包流程和官方核独立维护参考表与动量。36 步 × 4 卡 × 2 表 = **288 次**，每次核对历史行集合、这些行的 BF16 权重及 FP32 动量，逐位一致。此组额外执行参考更新，不用于计时。[单卡对全表](validation/review-20261228-staging/compare_host.json)还覆盖普通和锁页内存、空梯度、未过筛行及中途恢复。Fork 中五项 CPU 测试通过，包括不同大小表交替更新、超限分支、断点保存和继续训练。
 
@@ -289,7 +356,7 @@ torchrun --standalone --nproc-per-node=4 validation/benchmark_sinkhorn_offload_p
 
 ### FSDPTurbo 主仓 A5 卸载基线
 
-**12 月 26 日的训练器连通性验证。** 当时只跑主仓已有的 ElasticBuffer + ActiveRowAdam。128.23 ms 来自这个版本；12 月 28 日的[四卡主对照](#fork-四卡卸载对照)使用另一轮的 124.86 ms。固定 [Ascend/FSDPTurbo 主仓 1151be9](https://gitcode.com/Ascend/FSDPTurbo/tree/1151be92ba7eaf894744f61f1206b36f93b927ba)，从 [config_A5.yaml](https://gitcode.com/Ascend/FSDPTurbo/blob/1151be92ba7eaf894744f61f1206b36f93b927ba/examples/deepseek_v41/config_A5.yaml) 读算子和优化器设置。主仓查表时按请求取行，反向把行梯度送给该分片的持有者，CPU 上的 Adam 只更新有稀疏梯度的行。它不需要把 W/M 行送去 NPU 做全表归一化。
+**12 月 26 日的训练器连通性验证。** 当时只跑主仓已有的 ElasticBuffer + ActiveRowAdam。128.23 ms 来自这个版本；12 月 28 日的[主机暂存对照](#历史对照12-月-28-日的主机暂存优化)使用另一轮的 124.86 ms。固定 [Ascend/FSDPTurbo 主仓 1151be9](https://gitcode.com/Ascend/FSDPTurbo/tree/1151be92ba7eaf894744f61f1206b36f93b927ba)，从 [config_A5.yaml](https://gitcode.com/Ascend/FSDPTurbo/blob/1151be92ba7eaf894744f61f1206b36f93b927ba/examples/deepseek_v41/config_A5.yaml) 读算子和优化器设置。主仓查表时按请求取行，反向把行梯度送给该分片的持有者，CPU 上的 Adam 只更新有稀疏梯度的行。它不需要把 W/M 行送去 NPU 做全表归一化。
 
 **共同负载。** 单机四卡，六层文本主干，宽 256、4 个注意力头，两个接入点（索引 1、4），每卡每表 3,000,320 × 256，英文 PTB 每卡 4 条序列，每条 129 个输入位置、128 个预测目标。沿用种子 1541 和检查点 1、14 层的切片初始化。前 6 步预热，随后 30 步计时。均步取最慢卡窗口墙钟除以 30，P50/P95 先逐步取最慢卡；显存取四卡中最大的 PyTorch 已分配张量峰值，另列分配器预留峰值，均为十进制 GB。完整八卡多模态样例的数据、模型及并行规模与本试验不同。
 

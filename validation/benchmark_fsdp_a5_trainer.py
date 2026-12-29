@@ -39,11 +39,13 @@ class MeasuredTrainer(DeepseekV41Trainer):
         self.args = args
         self.records = []
         self.history = []
+        self.row_counts = []
 
     def build_optimizer(self):
         opt = super().build_optimizer()
 
-        def start(*_):
+        def start(optimizer, args, kwargs):
+            self.row_counts.append([0 if g is None else g._nnz() for g in kwargs["sparse_gradients"]])
             self.table_start = perf_counter_ns()
 
         def finish(*_):
@@ -131,15 +133,18 @@ def main():
     p.add_argument("--ptb", type=Path, required=True)
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
+    p.add_argument("--steps", type=int, default=36)
     p.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--original-attention", action="store_true",
                    help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
-    p.set_defaults(seed=1541, rows=3_000_000, steps=36, warmup=6, batch=4, length=128)
+    p.set_defaults(seed=1541, rows=3_000_000, warmup=6, batch=4, length=128)
     args = p.parse_args(sys.argv[2:])
     if args.shadow and (not args.sinkhorn or args.sinkhorn_backend != "ascendc"):
         p.error("--shadow requires --sinkhorn with Ascend C")
+    if args.steps <= args.warmup:
+        p.error("Expected at least one measured step")
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 4:
         p.error("Expected four ranks and a fresh output path")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
@@ -177,7 +182,9 @@ def main():
                 assert state["momentum"].dtype == torch.float32 and state["momentum"].device.type == "cpu"
                 assert before != after and state["momentum"].isfinite().all()
                 checks.append(dict(layer=table.layer_id, initial=before, final=after, steps=state["step"],
-                                   touched=int(state["touched"].sum()), momentum=digest(state["momentum"])))
+                                   momentum=digest(state["momentum"])))
+                if "touched" in state:
+                    checks[-1]["touched"] = int(state["touched"].sum())
         else:
             checks = check_tables(opt, initial, args.steps)
         if len(trainer.records) != args.steps - args.warmup or not all(
@@ -185,12 +192,15 @@ def main():
         ):
             raise RuntimeError("Missing or nonfinite measurements")
         ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
-                            history=trainer.history, shadow_checks=getattr(trainer, "shadow_checks", []),
+                            history=trainer.history, row_counts=trainer.row_counts,
+                            shadow_checks=getattr(trainer, "shadow_checks", []),
                             reserved=trainer.reserved, tables=checks, source_ranges=spans, audit=trainer.audit,
                             cpus=sorted(os.sched_getaffinity(0))))
         if not dist.get_rank():
             summary = None if args.shadow else summarize(dict(ranks=ranks), 0)
+            source = root / "fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py"
             report = dict(commit=commit, a5_yaml_sha256=args.yaml_hash, seed=args.seed, depth=6,
+                          sinkhorn_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None,
                           layers=[1, 4], steps=args.steps, warmup=args.warmup, rows_per_rank=3_000_320,
                           cards=visible_devices(), device=torch.accelerator.get_device_name(), targets_per_step=2048,
                           python=sys.version.split()[0], torch=torch.__version__, torch_npu=version("torch-npu"),

@@ -1,6 +1,8 @@
 # Engram · SinkhornMomentum
 
-**2026-12-28 · [FSDPTurbo Fork 四卡卸载与精度对照](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：六层双表，双融合·卸载均步从 192.05 降至 **166.00 ms**，双表更新中位数从 72.34 降至 **45.94 ms**。相同主机适配下官方核·卸载为 168.31 ms/步，主仓·卸载 ActiveRowAdam 基线为 124.86 ms/步。采用同配置跨轮比较；同一份裁剪后梯度下，288 次表更新的权重与动量逐位一致。下文为独立算子与训练实验。
+**2026-12-29 · [FSDPTurbo 四卡稀疏更新](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：只取本步梯度行；缺席行冻结，显式零梯度仍计算。六层双表跑 180 步，双融合·卸载均步 **130.29 ms**。对主仓 ActiveRowAdam 两次独立训练，loss 最大绝对差分别为 0.01091、0.01478。同一份梯度下，Ascend C 与官方 TileLang 核的 1,440 次表更新逐位一致。[框架双列图与第 7 行示例](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [离线复核](validation/verify_sparse_training.py)
+
+## 独立模拟实验
 
 **主推双融合·不卸载。** 在显存不足时，候选方案是双融合·卸载（跨步流水）。两者可选择 TileLang 或手写 Ascend C。基线保留 DeepSeek 四类原核，并用 TileLang 优化了两处必要适配。
 
@@ -8,7 +10,7 @@
 
 **2026-12-26 · [FSDPTurbo 八卡完整模型验证](SINKHORN_RFC_HANDOFF.md#八卡完整模型启动验证)**：DeepSeek-V4.1-Flash 的 40 层双表配置在主干权重初始化时显存不足，完成 0 步。仅路由专家的 BF16 权重就需要 126.56 GiB/卡，超过 96 GiB。下方四卡数字来自六层缩比实验，不是完整模型的五组对比。
 
-## 三种方案
+### 三种方案
 
 | 固定名称 | 跨步保存 W/M | 更新实现 | 训练中的角色 |
 |---|---|---|---|
@@ -18,7 +20,7 @@
 
 “官方核”说明四类计算核的来源。筛行和跨卡逻辑由项目提供；A 已用独立核计算初始行长度，并把最终方向之后的精度转换、减法、限幅和 FP8 写回合成一个核。三组都用行缩放屏蔽未过筛行。**基线不再保存整片 FP32 权重工作副本**，B 相对 A 少存的是初始方向和最终方向。
 
-## 四卡实测
+## 模拟实验四卡实测
 
 [2026-12-25 主对照](SINKHORN_RFC_HANDOFF.md)：六层 PTB，双表，每卡每表 3,000,320 × 256，预热 6 步后连续计时 30 步，计入末步排空。下表是整步均值，显存是每卡框架已分配张量峰值，不是整卡占用。本轮四卡计时未观察到同卡其他进程，见[单核收益与整步波动](SINKHORN_RFC_HANDOFF.md#如何看共享机上的波动)。
 
@@ -43,4 +45,4 @@ B、C 的两种后端在中间五轮都每次搬入 16 行 G 和新 M，四级�
 
 [共用更新接口](validation/sinkhorn_update.py) · [TileLang](validation/sinkhorn_tilelang_recompute.py) · [手写 Ascend C](validation/sinkhorn_ascendc.asc) · [编译与调用](validation/sinkhorn_ascendc.py) · [六层训练](validation/benchmark_sinkhorn_overlap.py)
 
-用 `python3 -B validation/verify_sinkhorn_review.py` 离线复核当前记录。历史脚本和数据保留原实验语义；复现本轮只使用[本轮命令](SINKHORN_RFC_HANDOFF.md#复现环境与命令)。
+框架实验用 `python3 -B validation/verify_sparse_training.py`，独立模拟实验用 `python3 -B validation/verify_sinkhorn_review.py`。历史脚本和数据保留原实验语义；复现本轮只使用[本轮命令](SINKHORN_RFC_HANDOFF.md#复现环境与命令)。
