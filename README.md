@@ -2,6 +2,8 @@
 
 **2026-12-29 · [FSDPTurbo 四卡稀疏更新](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：只取本步梯度行；缺席行冻结，显式零梯度仍计算。六层双表跑 180 步，双融合·卸载均步 **130.29 ms**。对主仓 ActiveRowAdam 两次独立训练，loss 最大绝对差分别为 0.01091、0.01478。同一份梯度下，Ascend C 与官方 TileLang 核的 1,440 次表更新逐位一致。[框架双列图与第 7 行示例](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [离线复核](validation/verify_sparse_training.py)
 
+[稀疏更新分段与全尺寸推算](SINKHORN_RFC_HANDOFF.md#稀疏分段与全尺寸推算)：按 V4.1-Flash 的真实哈希布局估算，8 × 4,096 个文本位置平均每卡每表约 7.13 万行。四卡回放这一行数，CPU 取行和写回约占分段总时间的 69%。
+
 ## 独立模拟实验
 
 **主推双融合·不卸载。** 在显存不足时，候选方案是双融合·卸载（跨步流水）。两者可选择 TileLang 或手写 Ascend C。基线保留 DeepSeek 四类原核，并用 TileLang 优化了两处必要适配。

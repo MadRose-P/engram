@@ -30,7 +30,7 @@ GLOBAL_ROWS = 12_000_000
 STEP = 0.0003
 
 
-def device_trace(backend, weight, momentum, grad):
+def device_trace(backend, weight, momentum, grad, global_rows=GLOBAL_ROWS):
     """Separate local compute from VP waiting on the current stream, outside the training runs."""
     marks = []
 
@@ -53,7 +53,7 @@ def device_trace(backend, weight, momentum, grad):
     mark("prepare")
     dist.all_reduce(total)
     mark("row_reduce")
-    keep = lengths > total / GLOBAL_ROWS * 0.001
+    keep = lengths > total / global_rows * 0.001
     r = keep.float()
     c = r.new_ones(WIDTH)
     mark("screen")
