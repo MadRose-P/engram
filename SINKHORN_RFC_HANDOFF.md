@@ -20,6 +20,7 @@
 - 12 月 25 日至 26 日：[第一阶段，模拟训练](#第一阶段模拟测试)。先看整片更新，再看替换主干配置后的结果。
 - 12 月 26 日至 28 日：[第二阶段，接入 FSDPTurbo](#第二阶段接入-fsdpturbo)。先验证主仓和八卡启动条件，再定位主机瓶颈并复用暂存区。
 - 12 月 29 日：[只更新本步梯度行](#fork-四卡卸载对照) → [拆开一次卸载更新](#稀疏分段与全尺寸推算) → [均分版与舍入反例](#均分版为什么快又为什么暂时没用) → [最新保序版](#保序版完整设备更新)。
+- 12 月 29 日晚至 30 日：[八卡十层图文训练](#八卡十层图文训练)。完整单表，使用主仓图文示例。
 
 ## 第一阶段：模拟测试
 
@@ -261,7 +262,7 @@ python validation/check_fsdp_a5_full.py --source "$FSDP_SRC" --checkpoint "$DS_C
 
 #### 八卡十层单表的启动条件
 
-**12 月 28 日未取得八张空闲卡。** [驱动](validation/benchmark_fsdp_a5_8p.py)使用主仓 `config_8p_A5.json`，保留 384,006,168 行 × 256 的完整单表、32 个路由专家、默认图文输入管线；准备预热 2 步、计时 3 步。12 月 28 日卡池服务不可达，等待 25 分钟未获得全空闲的 8 卡，未启动训练，也没有八卡耗时或显存数据。前面 40 层模型的显存不足 属于另一套配置。
+**12 月 28 日未取得八张空闲卡。** 当天没有启动十层训练。前面 40 层模型的显存不足属于另一套配置。后续实跑见[八卡十层图文训练](#八卡十层图文训练)。
 
 ### 历史对照：12 月 28 日的主机暂存优化
 
@@ -670,6 +671,39 @@ TASK_QUEUE_ENABLE=1 torchrun --standalone --nproc-per-node=4 validation/check_ba
     --candidate "$OUT/uniform.so" --output "$OUT/rounding.json"
 # 离线重算仓内归档
 python3 -B validation/verify_dynamic_balance.py
+```
+
+</details>
+
+### 八卡十层图文训练
+
+**12 月 29 日晚至 30 日，测试主仓十层示例。** 这次要看完整图文训练步里，换掉 Engram 表的优化器有什么影响。三组都用同一份 [FSDPTurbo 源码](https://gitcode.com/pengshihao/FSDPTurbo/tree/3eace2c7fc1a677d7a74b71a14ee76281dcd57a7)，主仓 Adam 走默认分支，DeepSeek 版本和双融合共用同一套主机卸载流程。只有后两组用相同的优化算法。
+
+**模型和输入。** 主仓 `config_8p_A5.json` 是十层语言主干、32 层视觉塔、32 个路由专家、索引 1 的一张表。整表有 384,006,168 行，每行 256 个数。按主仓规则对齐并切到八卡后，每个进程管理 48,001,024 行。使用 DeepSeek‑V4.1‑Flash‑1017 的分词器，按示例随机初始化训练参数，不加载推理权重。每卡一条序列，最多 4,096 个位置，FSDP、EP、VP 均为 8，全局裁剪阈值 1.0。
+
+**整表很大，每步实际更新多少行？** 主仓示例把同一条图文样本复制了 64 次，每条包含两张 512 × 512 的图片，文字由同一句话重复组成。CPU 预检走主仓的图文处理、分词和哈希，得到 4,096 个位置。按行号去重后，八个分片依次只查到 69、69、73、81、81、89、93、93 行，共 648 行。这是掩码处理前的查询数。优化器实际处理多少行，以反向后传入的稀疏梯度为准。不能用这组重复输入预测前文 PTB 每卡 71,299 行时的性能。
+
+**启动记录。** 首次启动在初始化参数时遇到八卡广播错误（HcclBroadcast，507018），当时还没执行优化器。原配置重试通过初始化，在加载图文数据时发现 pyarrow 27 与 NumPy 1.26.4 不兼容。隔离安装 pyarrow 24.0.0 后，主仓数据管线已通过 CPU 预检。这两次尝试都没有完成训练步，均不计时。
+
+**计时方法。** [八卡驱动](validation/benchmark_fsdp_a5_8p.py)调用主仓训练器，每组独立启动，跑 5 步，前 2 步预热。完整均步取八卡中最长的连续 3 步时间除以 3，包含前向、反向、裁剪、主干和表更新。表更新从表优化器接手梯度到写回主机表结束，每步取最慢卡，再取 3 步的中位数。这一段包含在整步中。单卡显存峰值取计时期间八卡中最高的已分配张量字节数，主机表和优化器状态另外统计。三个样本只能用于短跑观察。
+
+<details>
+<summary>复现八卡十层训练</summary>
+
+沿用[主仓环境](#八卡完整模型启动验证)，使用 NumPy 1.26.4、pyarrow 24.0.0、datasets 5.2.0 和[四卡对照的计算核依赖](#复现四卡)。把 `FSDP_SRC` 指向 3eace2c，`DS_CHECKPOINT` 指向本机 1017 模型目录，`OUT` 指向新建的空目录。图文样本用主仓 `examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py` 生成，参数为 `--num_samples 64 --num_pics 2 --pic_width 512 --pic_height 512 --text_length 4096 --seed 42`，`DATASET` 指向生成的 JSONL。按本机用卡规则取得八卡，使用主仓 `run.sh` 的 CPU 绑定、HCCL 端口及任务队列设置，三组依次执行。这里不沿用四卡专用的 HCCL 算法覆盖。
+
+```bash
+export PYTHONPATH="$FSDP_SRC:$TILEKERNELS_ROOT:$PYTHONPATH"
+export TILELANG_DEFAULT_TARGET=ascend TASK_QUEUE_ENABLE=2 HCCL_NPU_SOCKET_PORT_RANGE=auto
+export CPU_AFFINITY_CONF=1,npu0:144-155,npu1:156-167,npu2:48-59,npu3:60-71,npu4:72-83,npu5:84-95,npu6:168-179,npu7:180-191
+run_eight() {
+    torchrun --standalone --nproc-per-node=8 validation/benchmark_fsdp_a5_8p.py \
+      --checkpoint "$DS_CHECKPOINT" --dataset "$DATASET" "$@"
+}
+run_eight --output "$OUT/adam.json"
+run_eight --sinkhorn --sinkhorn-backend tilelang --output "$OUT/ds.json"
+run_eight --sinkhorn --output "$OUT/fused.json"
+python3 -B validation/verify_fsdp_a5_8p.py "$OUT/adam.json" "$OUT/ds.json" "$OUT/fused.json"
 ```
 
 </details>

@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from benchmark_fsdp_a5_trainer import MeasuredTrainer, gather, summarize, visible_devices
+from benchmark_fsdp_a5_trainer import MeasuredTrainer, gather, register_deepseek_reference, summarize, visible_devices
 import fsdp_turbo
 import torch
 import torch.distributed as dist
@@ -22,6 +22,7 @@ def main():
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--sinkhorn", action="store_true")
+    parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
     args = parser.parse_args()
     args.warmup, args.steps = 2, 5
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 8:
@@ -35,11 +36,13 @@ def main():
     recipe["model"].update(config_path=str(shape), model_name_or_path=str(args.checkpoint),
                            tokenizer_name_or_path=str(args.checkpoint))
     if args.sinkhorn:
-        recipe["ops"]["sinkhorn_momentum"] = "ascendc"
+        if args.sinkhorn_backend == "tilelang":
+            register_deepseek_reference()
+        recipe["ops"]["sinkhorn_momentum"] = args.sinkhorn_backend
     recipe["run"]["max_steps"] = args.steps
     recipe["data"]["dataset_path"] = str(args.dataset)
-    recipe["checkpoint"]["output_dir"] = str(args.output.parent / "ckpts8")
-    recipe["run"]["profile"]["output_dir"] = str(args.output.parent / "traces8")
+    recipe["checkpoint"]["output_dir"] = str(args.output.with_suffix(".ckpts"))
+    recipe["run"]["profile"]["output_dir"] = str(args.output.with_suffix(".traces"))
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.yaml"
         config.write_text(yaml.safe_dump(recipe))
@@ -55,16 +58,20 @@ def main():
         state = opt.sparse_optimizer.state[table.weight]
         assert state["step"] == args.steps and table.pending_sparse_grad() is None
         if args.sinkhorn:
-            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == "ascendc"
+            assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == args.sinkhorn_backend
         assert len(trainer.records) == args.steps - args.warmup
         assert all(math.isfinite(r[k]) for r in trainer.records for k in ("loss", "grad_norm"))
-        ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
+        assert len(trainer.row_counts) == args.steps and all(len(rows) == 1 for rows in trainer.row_counts)
+        ranks = gather(dict(records=trainer.records, history=trainer.history, rows=trainer.row_counts,
+                            elapsed_ms=trainer.elapsed, allocated=trainer.allocated, weight_bytes=table.weight.nbytes,
                             reserved=trainer.reserved, audit=trainer.audit, local_rows=table.local_rows,
                             state_bytes={k: t.nbytes for k, t in state.items() if isinstance(t, torch.Tensor)}))
         if not dist.get_rank():
             report = dict(commit=subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                                          text=True).strip(),
                           a5_yaml_sha256=hashlib.sha256(src.read_bytes()).hexdigest(), model_args=model_args,
+                          dataset_sha256=hashlib.sha256(args.dataset.read_bytes()).hexdigest(),
+                          seed=recipe["run"]["seed"], distributed=recipe["distributed"], recipe=recipe["optimizer"],
                           steps=args.steps, warmup=args.warmup, cards=visible_devices(), optimizer=expected,
                           ops=recipe["ops"], hccl_algo=os.getenv("HCCL_ALGO", "default"),
                           summary=summarize(dict(ranks=ranks), 0), ranks=ranks, passed=True)

@@ -31,6 +31,19 @@ from compare_sinkhorn_placement import gather
 from validate_sinkhorn_ptb import batches, corpus, digest, initialize_table, ptb_model_args
 
 
+def register_deepseek_reference() -> None:
+    """Expose the reference update only to the benchmark process."""
+    from fsdp_turbo.ops.registry import register_op
+
+    def official_tilelang(weight, momentum, grad, step, global_rows, group):
+        from sinkhorn_update import update
+
+        return update(weight, momentum, grad, backend="official", group=group,
+                      global_rows=global_rows, weight_step=step)
+
+    register_op("sinkhorn_momentum", "tilelang", devices=("npu",))(official_tilelang)
+
+
 class MeasuredTrainer(DeepseekV41Trainer):
     """Measure the native loop without reimplementing an optimizer step."""
 
@@ -149,15 +162,7 @@ def main():
         p.error("Expected four ranks and a fresh output path")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
     if args.sinkhorn and args.sinkhorn_backend == "tilelang":
-        from fsdp_turbo.ops.registry import register_op
-
-        def official_tilelang(weight, momentum, grad, step, global_rows, group):
-            from sinkhorn_update import update
-
-            return update(weight, momentum, grad, backend="official", group=group,
-                          global_rows=global_rows, weight_step=step)
-
-        register_op("sinkhorn_momentum", "tilelang", devices=("npu",))(official_tilelang)
+        register_deepseek_reference()
     commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     trainer = PTBTrainer(load_recipe(args, root), args)
     try:
