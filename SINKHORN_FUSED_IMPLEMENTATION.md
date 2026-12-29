@@ -1,10 +1,10 @@
-# 一张表的更新：DeepSeek 官方核与双融合逐步对照
+# 一张表的更新：DeepSeek 版本与双融合逐步对照
 
-[打开双列大图](validation/sinkhorn_flow.png) · [主实验与原始数据](SINKHORN_RFC_HANDOFF.md) · [没学过训练，先跟第 7 行走一遍](SINKHORN_WALKTHROUGH.md)
+[打开双列大图](validation/sinkhorn_flow.png) · [主实验与原始数据](SINKHORN_RFC_HANDOFF.md) · [没学过训练，先跟第 7 行走一遍](SINKHORN_WALKTHROUGH.md) · [动态分核图解](#动态分核16-行和-256-行分别管什么)
 
 前半篇讲模拟实验的整片更新。当前接入使用[本步稀疏更新](#接入-fsdpturbo从查表到写回)，选行范围不同。
 
-**左列 A 官方核·不卸载，右列 B 双融合·不卸载。** 从上往下讲一次完整更新，按同一编号横向比较。图中的 A 矩阵指初始候选方向，与方案代号 A 分开读。第 02、03 步在右边是一个核，第 08、09 步在右边也是一个核。C 双融合·卸载用右边的计算，在它外面增加主机查表、搬运与刷新。
+**左列 A DeepSeek 版本·不卸载，右列 B 双融合·不卸载。** 从上往下讲一次完整更新，按同一编号横向比较。图中的 A 矩阵指初始候选方向，与方案代号 A 分开读。第 02、03 步在右边是一个核，第 08、09 步在右边也是一个核。C 双融合·卸载用右边的计算，在它外面增加主机查表、搬运与刷新。
 
 ![两列对照：蓝色是 DeepSeek 原核，橙色是为原核补写的适配核，灰色是共用逻辑，绿色是双融合路径](validation/sinkhorn_flow.png)
 
@@ -14,11 +14,11 @@
 
 举例按每卡 300 万行、每行 256 个数算，W 用单位尺度 FP8 占 0.768 GB，G 用 BF16 占 1.536 GB，M 用 FP32 占 3.072 GB。实际测试每卡 3,000,320 行。HBM 是整张卡的显存，UB 是每个向量核可以反复使用的小块片上空间。“一块 16 行”指一个向量核一次搬入的行数，多个核负责不同块。
 
-[DeepSeek 公开接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py)中没有一个核接收 W。它们负责算方向，项目负责把方向变成新 W。左列的两处橙色适配也用 TileLang 编写，不能把左列等同于 DeepSeek 内部的训练器。
+[DeepSeek 公开接口](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_kernel.py)中没有一个核接收 W。它们负责算方向，项目负责把方向变成新 W。图中橙色的两步是我们补的适配。左列展示的是用公开核搭出的对照，DeepSeek 内部的完整训练流程并未公开在这些接口里。
 
 ### 谁在搬，谁在算？
 
-双融合的手写 Ascend C 用的是 **SIMD 向量编程**。TileLang 也用 `T.SimdVF()`。这里的 AIV 是向量核，SIMD 和 SIMT 是写计算的两种方式。以一个 AIV 上的一块为例：
+双融合使用 **SIMD 向量编程**，一条指令可以对一组数做同一个操作。这里的 AIV 是向量核，SIMD 和 SIMT 是写计算的两种方式。以一个 AIV 上的一块为例：
 
 | 环节 | 谁负责 | 这块数据怎样处理 |
 |---|---|---|
@@ -26,13 +26,13 @@
 | 计算 | AIV 上的 SIMD 向量指令 | 一条 FP32 向量指令可以对 64 个数做同一运算；256 个数分四段。M、A 都是对应位置相乘、相加，不是两矩阵相乘 |
 | 写出 | MTE3 搬运单元 | 把 UB 里的输出写回 HBM。准备写新 M 和长度，最后写回只写新 W |
 
-标量指令负责块号、循环和同步。搬运和计算有分工，并不表示用了 SIMD/SIMT 混合编程。SIMT 是让很多线程各自按编号取数、判断和计算；相邻线程也可以访问相邻地址。索引跳跃或分支多时可以考虑它，实际速度要测。[Ascend C 混合编程指南](https://asc.gitcode.com/guide/programming_guide/advanced_programming/advanced_ai_core_programming_model/simd_simt_hybrid_programming/overview.html)
+标量指令负责块号、循环和同步。搬运和计算有分工，并不表示用了 SIMD/SIMT 混合编程。SIMT 是让很多线程各自按编号取数、判断和计算；相邻线程也可以访问相邻地址。索引跳跃或分支多时可以考虑它，实际速度要测。[混合编程指南](https://asc.gitcode.com/guide/programming_guide/advanced_programming/advanced_ai_core_programming_model/simd_simt_hybrid_programming/overview.html)
 
 **行号离散和数值稀疏是两件事。** 例如前向查第 7、900、12 行，要按行号跳着读。进入优化器时 G 已按行号排好，没有新梯度的行也可能有历史动量。即使一块只有第 7 行过筛，仍连续读取这块，用 r 把其余行的方向置零。这里没有按过筛行号跳着取数。
 
 ## 02–04　为什么少存一整张 A
 
-| 动作 | 官方核·不卸载 | 双融合·不卸载 |
+| 动作 | DeepSeek 版本·不卸载 | 双融合·不卸载 |
 |---|---|---|
 | 读到 UB | 每块 16 行 G、旧 M；暂不读 W | 每块 16 行 G、旧 M；暂不读 W |
 | 每行怎么算 | 4 段，每段 64 个数；G 从 BF16 转 FP32 | 4 段，每段 64 个数；G 从 BF16 转 FP32 |
@@ -53,7 +53,7 @@
 
 ## 05–07　五轮中怎样只更新缩放系数
 
-下表与手算示例对应最初的整片模拟。当前 Ascend C 的[动态分核](#动态分核16-行和-256-行分别管什么)按打包行数跳过末尾的空核，块内仍按 16 行搬运和计算。
+下表与手算示例对应最初的整片模拟。当前双融合的[动态分核](#动态分核16-行和-256-行分别管什么)按打包行数跳过末尾的空核，块内仍按 16 行搬运和计算。
 
 假设某一行暂时只看两个数，A 是 [3, 4]。r 是这行的累计倍率，c 的两个数分别是这两列的累计倍率。每个坐标的当前值 = 对应的 A × 这行的 r × 这列的 c。为便于手算，下面省略防止除零的极小数。
 
@@ -66,26 +66,26 @@
 
 **r 只有第一次才直接是原始行长度的倒数。** 以后要用旧 r 除以当前行长度。表中第二次按行时，核输出的 `row_norm` 是归一化前的 0.5，写回的 r 是 0.4。两者用途不同。列的长度需要全表提供，上表是假设它们的长度，不能从这一行单独推出。
 
-| 每轮动作 | 官方核·不卸载 | 双融合·不卸载 |
+| 每轮动作 | DeepSeek 版本·不卸载 | 双融合·不卸载 |
 |---|---|---|
 | 调度与搬入 | 每批分配 256 行，逐行搬入 A，四级缓冲 | 每批分配 256 行，每次各搬 16 行 G 和新 M，四级缓冲 |
 | 获取一行 A | 读 1 KiB 的 FP32 A | 读 512 B 的 G 和 1 KiB 的新 M，片上重建 A |
 | 计算行长度和倒数 | 每次向量函数处理 1 行 | 每次向量函数处理一块，最多 16 行一起开方、求倒数 |
 | 按行更新 r | 计算当前行长度，旧 r ÷（行长度 + ε） | 计算当前行长度，旧 r ÷（行长度 + ε） |
 | 统计列 | 归一化后的行逐元素平方，累加到本核 256 个数 | 归一化后的行逐元素平方，累加到本核 256 个数 |
-| 合并本卡各核 | DeepSeek step_reduce，按核编号求和 | TileLang 复用 DeepSeek step_reduce；Ascend C 手写相同顺序 |
+| 合并本卡各核 | 按核编号顺序累加每个核的部分和 | 按核编号顺序累加每个核的部分和 |
 | 跨卡与更新 c | 合计 256 个列平方和，开方；旧 c ÷（列长度 + ε），全零列置零 | 合计 256 个列平方和，开方；旧 c ÷（列长度 + ε），全零列置零 |
 
-比如两张卡对某列的平方和贡献分别是 9、16，全表列长度就是 √(9+16) = 5。每卡都把这一列原来的 c 除以 5。**列归一化靠改变 c 生效，既不用交换完整的列，也不再写出整个归一化矩阵。** 下一轮用更新后的 c 恢复当前行。这种保存 r、c 的设计来自官方核。我们的变化是每轮重建 A，不再从 HBM 读 A。
+比如两张卡对某列的平方和贡献分别是 9、16，全表列长度就是 √(9+16) = 5。每卡都把这一列原来的 c 除以 5。**列归一化靠改变 c 生效，既不用交换完整的列，也不再写出整个归一化矩阵。** 下一轮用更新后的 c 恢复当前行。这种保存 r、c 的设计来自 DeepSeek 版本。我们的变化是每轮重建 A，不再从 HBM 读 A。
 
 每行的 256 个数都在本卡，算行长度、更新 r 不用跨卡。每列的数分在各卡；行归一化会改变每列的平方和，所以每轮要用当前值重新做一次向量 AllReduce，五轮共五次。加上筛行的一次，四卡时每卡每表的逻辑输入是 4 + 5 × 1,024 = 5,124 B。两张表共 12 次。这不是链路实测字节数，也不包含查表、反向或训练器的同步。
 
 ### 一次搬 16 行，哪些计算一起做？
 
-**一次搬 16 行，一次调用向量函数，最多 16 行一起开方、求倒数。** 每行仍使用自己的长度，列平方和仍按行号顺序累加。下面放大一个向量核处理第 1～16 行的过程，TileLang 和 Ascend C 的做法相同。
+**一次搬 16 行，一次调用向量函数，最多 16 行一起开方、求倒数。** 每行仍使用自己的长度，列平方和仍按行号顺序累加。下面放大一个向量核处理第 1～16 行的过程。
 
 1. **分工和搬入。** 这张卡有 64 个向量核。第一个核从第 1～256 行开始，第二个核从第 257～512 行开始。每核把分到的 256 行拆成 16 块，每块 16 行。一个满块读 8 KiB 的 G 和 16 KiB 的新 M；四套缓冲轮换使用，让搬运和计算有机会重叠。
-2. **先算每行的平方和。** 用 G 和新 M 重建 A，按 r 和 c 得到当前值 X。一行 256 个 FP32 分成 4 段，每段 64 个数，按与官方核相同的顺序算出这一行的平方和。X 暂时存在 UB 里刚读完的那行 M 的位置。**改的是片上副本，HBM 中的新 M 仍在。** 这样 16 行 X 都留在片上，没有额外的大矩阵写回。
+2. **先算每行的平方和。** 用 G 和新 M 重建 A，按 r 和 c 得到当前值 X。一行 256 个 FP32 分成 4 段，每段 64 个数，按与 DeepSeek 版本相同的顺序算出这一行的平方和。X 暂时存在 UB 里刚读完的那行 M 的位置。**改的是片上副本，HBM 中的新 M 仍在。** 这样 16 行 X 都留在片上，没有额外的大矩阵写回。
 3. **把耗时的开方和除法集中做。** 一个向量可以放 64 个 FP32。把这一块的 16 个平方和放进前 16 个位置，每个位置对应一行。一次向量开方得到 16 个长度，再一次向量除法得到 16 个倒数。最后一块若只有 3 行，就只使用前 3 个结果。没有把 16 行的平方和加在一起。
 4. **再按原顺序累加列平方和。** 依次取这 16 行 X，每行乘自己的倒数，同时用同一个倒数更新该行的 r。每行归一化之后，256 个值各自平方，累加到对应列。列累加值在寄存器里保留到整块算完，再存回 UB。当前保序动态分核也沿用该 FP32 加法顺序。
 
@@ -97,9 +97,9 @@
 
 第十次刚按列缩放，行的长度可能又改变了。最后再按行归一化一次。此时没有下一轮，不需要把新 r 存回去，也不再需要跨卡求和。
 
-| 动作 | 官方核·不卸载 | 双融合·不卸载 |
+| 动作 | DeepSeek 版本·不卸载 | 双融合·不卸载 |
 |---|---|---|
-| 最终归一化读什么 | 官方 finalize 每次读 1 行 A、对应 r，每核读一次 c | 融合写回每块读 16 行 G、新 M、旧 W、对应 r，每核读一次 c |
+| 最终归一化读什么 | DeepSeek finalize 每次读 1 行 A、对应 r，每核读一次 c | 融合写回每块读 16 行 G、新 M、旧 W、对应 r，每核读一次 c |
 | 恢复当前行 | 用 A、r、c 恢复当前行 | 先重建 A，用 A、r、c 恢复当前行 |
 | 如何算最后的系数 | 每行单独开方、相除 | 每块最多 16 行一起开方、相除 |
 | 最终方向 D | 当前行乘以 16 ÷（当前行长度 + ε） | 当前行乘以 16 ÷（当前行长度 + ε） |
@@ -123,12 +123,12 @@
 
 ## 从图定位源码与实测
 
-| 位置 | 官方核·不卸载 | 双融合·不卸载 |
+| 位置 | DeepSeek 版本·不卸载 | 双融合·不卸载 |
 |---|---|---|
-| 02–03 | [官方动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L319) | [TileLang 准备核](validation/sinkhorn_tilelang_recompute.py#L232) · [Ascend C 的 candidate 和 prepareVF](validation/sinkhorn_ascendc.asc#L61) |
+| 02–03 | [DeepSeek 动量核](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L7) ＋ [行范数适配](validation/sinkhorn_tilelang_recompute.py#L319) | [模拟对照的准备核](validation/sinkhorn_tilelang_recompute.py#L232) · [candidate 和 prepareVF](validation/sinkhorn_ascendc.asc#L61) |
 | 04、07 | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) | [筛行、HCCL、零列保护](validation/sinkhorn_update.py) |
-| 05–06 | [官方行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [TileLang 重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [Ascend C 计算](validation/sinkhorn_ascendc.asc#L267) · [搬运](validation/sinkhorn_ascendc.asc#L306) · [卡内归约](validation/sinkhorn_ascendc.asc#L254) |
-| 08–09 | [官方 finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L281) | [TileLang 写回核](validation/sinkhorn_tilelang_recompute.py#L142) · [Ascend C 的 writebackVF](validation/sinkhorn_ascendc.asc#L144) · [applyWeight](validation/sinkhorn_ascendc.asc#L75) |
+| 05–06 | [DeepSeek 行核和卡内归约](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L90) | [模拟对照的重建核](validation/sinkhorn_tilelang_recompute.py#L34) · [计算](validation/sinkhorn_ascendc.asc#L267) · [搬运](validation/sinkhorn_ascendc.asc#L306) · [卡内归约](validation/sinkhorn_ascendc.asc#L254) |
+| 08–09 | [DeepSeek finalize](https://github.com/deepseek-ai/TileKernels/blob/370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18/tile_kernels/engram/engram_sinkhorn_asc.py#L229) ＋ [权重适配](validation/sinkhorn_tilelang_recompute.py#L281) | [模拟对照的写回核](validation/sinkhorn_tilelang_recompute.py#L142) · [writebackVF](validation/sinkhorn_ascendc.asc#L144) · [applyWeight](validation/sinkhorn_ascendc.asc#L75) |
 
 [四卡单表分段时间、显存与激活行对照](SINKHORN_RFC_HANDOFF.md) · [MindStudio 原始库](validation/review-20261225-ends/mindstudio.zip) · [重画本图](validation/plot_sinkhorn_flow.py)。
 
@@ -138,11 +138,11 @@
 
 [打开框架双列大图](validation/sinkhorn_fsdp_flow.png) · [第二阶段：框架实测](SINKHORN_RFC_HANDOFF.md#第二阶段接入-fsdpturbo) · [逐步精度与裁剪](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)
 
-前一张图从 **W、G、M 已在显存** 开始。这张图再往前走，从输入词查表开始，一直跟到下一步能读到新权重。**左列是 FSDPTurbo 默认的主仓·卸载（ActiveRowAdam），右列是 Fork 的双融合·卸载（Ascend C）。** 两边都把 BF16 查表权重留在 CPU；右边只把本次更新所需的行送到 NPU。新图从 01 重新编号。
+前一张图从 **W、G、M 已在显存** 开始。这张图再往前走，从输入词查表开始，一直跟到下一步能读到新权重。**左列是 FSDPTurbo 默认的主仓·卸载（ActiveRowAdam），右列是 Fork 的双融合·卸载。** 两边都把 BF16 查表权重留在 CPU；右边只把本次更新所需的行送到 NPU。新图从 01 重新编号。
 
 ![主仓·卸载与双融合·卸载的逐步对照：前向、反向和全局裁剪共用，选行规则相同，从取数开始分叉，写回主机表后汇合](validation/sinkhorn_fsdp_flow.png)
 
-**第三组“官方核·卸载”在哪里？** 沿右列走，只将绿色的 08、09 换成前图左列的 DeepSeek 四类 TileLang 核和两处适配核。橙色的行整理、搬运、精度转换和主机写回相同，筛行门槛与通信规则也相同。这个对照只在[实验驱动](validation/benchmark_fsdp_a5_trainer.py)中注册。左列的“主仓”指 FSDPTurbo，右列可替换的“官方核”指 DeepSeek，二者不是同一个基线。
+**第三组“DeepSeek 版本·卸载”在哪里？** 沿右列走，只将绿色的 08、09 换成前图左列的 DeepSeek 提供的四类核和两处适配核。橙色的行整理、搬运、精度转换和主机写回相同，筛行门槛与通信规则也相同。这个对照只在[实验驱动](validation/benchmark_fsdp_a5_trainer.py)中注册。左列的“主仓”指 FSDPTurbo，右列可替换的“DeepSeek 版本”指公开核加两处适配，二者不是同一个基线。
 
 ### 01–04　哪些事情仍由训练器决定
 
@@ -156,7 +156,7 @@
 
 **两列选完全相同的行。** 换到下一步，把反向的输出想成一张签到表。第 7 行没签到，就不取它的权重和动量。第 12 行签到了，哪怕这一行的 256 个数全是零，也要取出来算。这里的“签到”看的是反向合并后稀疏梯度里有没有这个行号；不重新查前向哈希，也不用“梯度是否非零”代替行号。
 
-| 行号与本步情况 | 主仓·卸载 ActiveRowAdam | 双融合·卸载 Ascend C |
+| 行号与本步情况 | 主仓 Adam·卸载 | 双融合·卸载 |
 |---|---|---|
 | 7：以前有动量，这一步没有梯度记录 | 不取这一行，权重和两个矩都不变 | 不取这一行，权重和动量都不变 |
 | 12：同一行的两份梯度刚好相抵，行号还在 | 取这一行，更新两个矩，权重可能改变 | 取这一行，更新动量并计算方向，过筛后权重可能改变 |
@@ -176,25 +176,29 @@
 
 ### 动态分核：16 行和 256 行分别管什么
 
-[当前 Ascend C 代码](https://gitcode.com/pengshihao/FSDPTurbo/blob/3eace2c7fc1a677d7a74b71a14ee76281dcd57a7/fsdp_turbo/ops/sinkhorn_momentum/_ascendc/sinkhorn.asc#L370)只改变中间五轮归一化的核数。**16 行**是一次搬入和向量函数处理的最大行数；**256 行**是分给一个核的一批任务。准备、写回和六次跨卡求和不变。
+假设这一步，一张卡只拿到了 1,794 行梯度。卡上有 64 个向量核（AIV），要让它们全都开工吗？**当前版本只启动 8 个核。** 原来也是这 8 个核在算行，另外 56 个核没有行可算，却还得各自写一组零，等卡内汇总时再读回来。
 
-假设一张卡有 64 个向量核（AIV），本步打包了 1,794 行。分成 7 批完整的 256 行，最后还有 2 行，合计 8 批。
+这项改动用在[第一张图](validation/sinkhorn_flow.png)的第 05、06 步。五轮归一化都用同样的分法。图中第 02 步的每个小格代表一个核，第 03 步的长条则表示这个核分几次搬完数据。
 
-| 动作 | 官方核·卸载 TileLang | 双融合·卸载 Ascend C 原版 | 双融合·卸载 Ascend C 当前 |
-|---|---|---|---|
-| 按批分工 | 每 256 行一批，按核号轮流领取 | 每 256 行一批，按核号轮流领取 | 每 256 行一批，按核号轮流领取 |
-| 启动多少个归一化核 | 64 | 64 | 8 |
-| 有行可算的核 | 8 | 8 | 8 |
-| 每次搬运 | 逐行读 A | 各读最多 16 行 G 和新 M | 各读最多 16 行 G 和新 M |
-| 卡内归约读取多少组列平方和 | 64 组，后 56 组为零 | 64 组，后 56 组为零 | 只读前 8 组，忽略其余空间 |
+[打开分核大图](validation/sinkhorn_dynamic_schedule.png) · [查看实际启动代码](https://gitcode.com/pengshihao/FSDPTurbo/blob/3eace2c7fc1a677d7a74b71a14ee76281dcd57a7/fsdp_turbo/ops/sinkhorn_momentum/_ascendc/sinkhorn.asc#L370)
 
-每个核最后给出 256 个列平方和。以 1,794 行为例，原版卡内归约要读 64 KiB 部分和，当前只读 8 KiB。临时张量仍按原来的上限分配，不能把少访问的字节说成显存容量节省。9,870 行启用 39 个核；71,299 行有 279 批，启用全部 64 个核，分工和原版一致。无梯度行的分片沿用空路径，本地跳过行计算但仍参与通信。
+![同样的 1,794 行，原版和当前版本都有 8 个核在算行，当前版本省掉了另外 56 个空核及其部分和的读取](validation/sinkhorn_dynamic_schedule.png)
 
-**为什么没有把小表分到全部 64 核？** 试过先切成 16 行一块再均分。1,794 行一共 113 块，49 个核各拿 2 块、15 个核各拿 1 块；最后一块只有 2 行。每核工作量更均匀，但每列先在哪些行之间相加变了。FP32 加法有舍入，极小的列统计差异也可能落在 FP8 的舍入边界上。实测出现了一处反例，所以当前只去掉末尾的空核，不重排非空行。[测试口径、性能和反例](SINKHORN_RFC_HANDOFF.md#动态分核对照)。
+**01　先数这一张卡要处理的行。** 这里数的是本步稀疏梯度中列出的行，包含后来没过筛的行。没过筛的行仍占一个位置，只是乘上零系数后，不再给任何一列贡献平方和。按原来的规则，每 256 行分成一批。1,794 行可以装满 7 批，还剩 2 行。剩下的也要算，所以一共是 8 批。
+
+**02　按批数启动向量核。** 批数小于 64，就一批交给一个核。批数超过 64，就先让 64 个核各领一批，再从第一个核开始轮流领。这样做有两个好处：小表不用叫醒没事做的核，大表仍能用满 64 个核。分批边界和各行相加的顺序都跟原版一样，这也是我们保留 256 行一批的原因。
+
+**03　每个核再把自己的活拆小。** 领到 256 行，不需要一次把这 256 行全搬到片上。每次各搬最多 16 行梯度 G 和新动量 M，算出这一小块的行长度、更新行系数，再把结果累加到各列。一个满批正好要搬 16 次。最后一个核只有 2 行，搬一次就够了。这个 16 是此前选好的搬运粒度，和启用几个核是两个问题。
+
+**04　把各核的结果加起来。** 每行有 256 列，所以每个核算完都交出 256 个 FP32 数，每个数对应一列。每组占 256 × 4 字节，也就是 1 KiB。原来要读 64 组，现在只读前 8 组，少读 56 KiB。剩下的空间依然预留着，不用去读它，也不需要先把它清零。各卡最后仍各拿出 256 个数做一次跨卡求和，更新列系数 c，然后进入下一轮。
+
+如果这张卡一行也没拿到，就跳过本地行计算，按原顺序参加通信，给其他卡贡献零。如果有 71,299 行，就会分成 279 批，前 23 个核各领 5 批，后 41 个核各领 4 批。**动态的是每次启动的核数，依据是这张卡此刻的行数。** 它和模型有几层、哪一层挂表无关，也不需要每步重新编译。
+
+**为什么不把 1,794 行均分给全部 64 个核？** 这条路也测过。把 16 行当成一份任务，的确可以让更多核同时算。但每个核先把哪些行加在一起也随之改变。有一次，最后写回的一个权重恰好从一个 FP8 值跳到了相邻的值。可以接着看[均分版的速度、反例和舍入图](SINKHORN_RFC_HANDOFF.md#均分版为什么快又为什么暂时没用)。
 
 ### 框架侧改了哪些地方
 
-[示例入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/examples/deepseek_v41/train.py#L205)读取 `ops.sinkhorn_momentum`。不设置时，[组合优化器](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L143)继续用 ActiveRowAdam；设为 `ascendc` 时改用 SinkhornMomentum。算子通过 FSDPTurbo 的后端注册和 PyTorch 的张量接口调用，[Ascend C 源码和编译入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/ops/sinkhorn_momentum/_ascendc)随 Fork 提供，首次使用或预编译时生成本机缓存。纯 PyTorch 的 `eager` 用于参考核验。
+[示例入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/examples/deepseek_v41/train.py#L205)读取 `ops.sinkhorn_momentum`。不设置时，[组合优化器](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L143)继续用 ActiveRowAdam；设为 `ascendc` 时改用 SinkhornMomentum。算子通过 FSDPTurbo 的后端注册和 PyTorch 的张量接口调用，[源码和编译入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/ops/sinkhorn_momentum/_ascendc)随 Fork 提供，首次使用或预编译时生成本机缓存。纯 PyTorch 的 `eager` 用于参考核验。
 
 | 右列环节 | 12 月 28 日：历史行补零 | 当前：只取本步梯度行 |
 |---|---|---|
@@ -206,4 +210,4 @@
 
 [Fork 的主机适配与缓存](https://gitcode.com/pengshihao/FSDPTurbo/blob/d4630eabec7434388f270edb9190d823ee89ddee/fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py)最多保留 131,072 行 × 256 × 6 字节，即 192 MiB 的主机暂存区。超过时使用普通临时内存，仍处理所有打包行。CPU 继续保存全表 BF16 权重和 FP32 动量；断点记录步号和动量，不再需要历史行标记。旧断点中多出的标记不会让历史行自动加入下一步。
 
-**这是对更新规则的选择。** 以前，缺席行的旧动量会衰减，过筛后还会参与列归一化，影响其他行。现在，缺席行冻结，不再贡献列平方和。因此不能要求新旧规则逐位一致。能要求逐位对齐的是**同一套选行规则、同一份梯度**下的官方核与双融合。DeepSeek 公开核只接收准备好的矩阵，不能据此推断其训练端怎样选行。[四卡逐步对照与原始记录](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)。
+**这是对更新规则的选择。** 以前，缺席行的旧动量会衰减，过筛后还会参与列归一化，影响其他行。现在，缺席行冻结，不再贡献列平方和。因此不能要求新旧规则逐位一致。能要求逐位对齐的是**同一套选行规则、同一份梯度**下的 DeepSeek 版本与双融合。DeepSeek 公开核只接收准备好的矩阵，不能据此推断其训练端怎样选行。[四卡逐步对照与原始记录](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)。
