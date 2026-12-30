@@ -2,7 +2,7 @@
 import json
 from math import ceil, isfinite
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 
 from verify_triton_training import BACKENDS, differences, metrics
 
@@ -80,6 +80,28 @@ def paired():
                   round(median(diff), 3), "wins", sum(x > 0 for x in diff))
 
 
+def compare_runs(suffix):
+    """Use the rank defining mean step time for an additive decomposition of each run."""
+    ref = read("ds_4_48_random_140")
+    tables = {}
+    for name in ("ds", "tr"):
+        run = read(name + "_4_48_random_140" + suffix)
+        assert run["ops"]["sinkhorn_momentum"] == BACKENDS[name]
+        for key in ("commit", "vp", "input_sha256", "batch", "steps", "warmup", "recipe", "hccl_algo"):
+            assert run[key] == ref[key]
+        for rank, base in zip(run["ranks"], ref["ranks"], strict=True):
+            assert rank["row_counts"] == base["row_counts"]
+            assert [x["initial"] for x in rank["tables"]] == [x["initial"] for x in base["tables"]]
+        _, step, table_p50 = metrics(run)
+        owner = max(run["ranks"], key=lambda r: r["elapsed_ms"])
+        table = mean(x["table_ms"] for x in owner["records"])
+        tables[name] = slowest([[x["table_ms"] for x in r["records"]] for r in run["ranks"]])
+        print(name, suffix, run["cards"], "step / table / rest means, table max-rank P50",
+              *(round(x, 4) for x in (step, table, step - table, table_p50)))
+    diff = [t - d for t, d in zip(tables["tr"], tables["ds"], strict=True)]
+    print("Triton slower two-table steps", sum(x > 0 for x in diff), "of", len(diff))
+
+
 def train():
     print("trainer: rows, mean step ms, two tables P50 ms, max/final loss delta vs DeepSeek")
     for batch in (32, 140):
@@ -112,3 +134,5 @@ if __name__ == "__main__":
     phases()
     train()
     paired()
+    compare_runs("")
+    compare_runs("_reverse")
