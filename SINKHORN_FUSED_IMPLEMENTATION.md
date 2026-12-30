@@ -176,6 +176,8 @@
 
 ### 动态分核：16 行和 256 行分别管什么
 
+以下用外置的 Ascend C 版本讲显式搬运。新接入的 Triton 版本沿用相同的 256 行分工，[批内执行方式见下表](#框架侧改了哪些地方)。
+
 假设这一步，一张卡只拿到了 1,794 行梯度。卡上有 64 个向量核（AIV），要让它们全都开工吗？**当前版本只启动 8 个核。** 原来也是这 8 个核在算行，另外 56 个核没有行可算，却还得各自写一组零，等卡内汇总时再读回来。
 
 这项改动用在[第一张图](validation/sinkhorn_flow.png)的第 05、06 步。五轮归一化都用同样的分法。图中第 02 步的每个小格代表一个核，第 03 步的长条则表示这个核分几次搬完数据。
@@ -198,7 +200,18 @@
 
 ### 框架侧改了哪些地方
 
-[示例入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/examples/deepseek_v41/train.py#L205)读取 `ops.sinkhorn_momentum`。不设置时，[组合优化器](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/models/deepseek/deepseek_v41/engram/engram_optimizer.py#L143)继续用 ActiveRowAdam；设为 `ascendc` 时改用 SinkhornMomentum。算子通过 FSDPTurbo 的后端注册和 PyTorch 的张量接口调用，[源码和编译入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/19ea76a246da136b6854efac008d6d0d2ebfd9f6/fsdp_turbo/ops/sinkhorn_momentum/_ascendc)随 Fork 提供，首次使用或预编译时生成本机缓存。纯 PyTorch 的 `eager` 用于参考核验。
+[示例入口](https://gitcode.com/pengshihao/FSDPTurbo/blob/3eace2c7fc1a677d7a74b71a14ee76281dcd57a7/examples/deepseek_v41/train.py#L205)读取 `ops.sinkhorn_momentum`。不设置时沿用主仓 ActiveRowAdam。当前框架实现设为 `triton`，纯 PyTorch 的 `eager` 用于参考核验。DeepSeek 版本和[外置双融合](validation/fsdp_ascendc/)只在实验进程中注册，训练器、主机存储、梯度合并和裁剪都走相同路径。外置版本在首次调用时构建本机缓存，框架仓不再携带它的编译脚本、C++ 绑定或设备源码。
+
+**两套双融合怎样分工？** Triton 和 TileLang 是不同的算子编程工具。这里的 DeepSeek 版本使用其公开的 TileLang 核。双融合的框架版用 Triton，独立保留的另一版用 Ascend C。两版计算相同的动量和方向、共用筛行与五轮跨卡归一化，都不把整张 A、D 写回显存。具体的搬运和执行方式有差别：
+
+| 同一环节 | 双融合 · Triton | 双融合 · Ascend C |
+|---|---|---|
+| 准备与写回 | 每个程序块处理最多 16 行，尾块用掩码保护 | 每次搬入最多 16 行，末块只搬有效行 |
+| 五轮归一化的分工 | 每 256 行一批，按批数与向量核数的较小值分配任务 | 每 256 行一批，按批数与向量核数的较小值分配任务 |
+| 每批内怎样更新列平方和 | 按行循环，一行的 256 列用向量计算，搬运交给编译器 | 显式搬入最多 16 行，批量求长度和倒数，再按行累加 |
+| 本卡收尾 | 按任务号递增合计部分和，再参加跨卡求和 | 按任务号递增合计部分和，再参加跨卡求和 |
+
+上面的分核图中，批次分配适用于两版；图里的 16 行搬运细节对应 Ascend C。两版是否给出相同的写回结果，见[四卡同梯度校验](SINKHORN_RFC_HANDOFF.md#四卡长训练和表副本对照)。
 
 | 右列环节 | 12 月 28 日：历史行补零 | 当前：只取本步梯度行 |
 |---|---|---|

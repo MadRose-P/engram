@@ -1,5 +1,7 @@
 # Engram · SinkhornMomentum
 
+**2026-12-30 · [四卡长训练和表副本对照](SINKHORN_RFC_HANDOFF.md#四卡长训练和表副本对照)**：FSDPTurbo 内接入 Triton，Ascend C 作为[独立对照](validation/fsdp_ascendc/)保留。[360 步 loss 曲线](validation/review-20261230-triton/loss.png) · [两套实现的分工](SINKHORN_FUSED_IMPLEMENTATION.md#框架侧改了哪些地方) · [核对原始记录](validation/verify_triton_training.py)
+
 **[动态分核实测](SINKHORN_RFC_HANDOFF.md#动态分核对照)**：相对官方 TileLang，四档负载下双融合 Ascend C 的单轮归一化 P50 降低 67%～80%，含六次跨卡求和的完整设备更新 P50 降低 6.68%～11.04%。[分核方法与舍入反例](SINKHORN_FUSED_IMPLEMENTATION.md#动态分核16-行和-256-行分别管什么) · [后续框架流水设计](SINKHORN_OVERLAP.md)。下方训练步时间来自动态分核前。
 
 **2026-12-29 · [FSDPTurbo 四卡稀疏更新](SINKHORN_RFC_HANDOFF.md#fork-四卡卸载对照)**：只取本步梯度行；缺席行冻结，显式零梯度仍计算。六层双表跑 180 步，双融合·卸载均步 **130.29 ms**。对主仓 ActiveRowAdam 两次独立训练，loss 最大绝对差分别为 0.01091、0.01478。同一份梯度下，Ascend C 与官方 TileLang 核的 1,440 次表更新逐位一致。[框架双列图与第 7 行示例](SINKHORN_FUSED_IMPLEMENTATION.md#接入-fsdpturbo从查表到写回) · [离线复核](validation/verify_sparse_training.py)

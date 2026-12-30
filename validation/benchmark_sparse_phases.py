@@ -19,7 +19,7 @@ from benchmark_sinkhorn_offload_phases import STEP, WIDTH, device_trace, digest
 from fsdp_turbo.models.deepseek.deepseek_v41.engram.sinkhorn_optimizer import SinkhornMomentum
 from fsdp_turbo.ops.registry import register_op, set_ops_backend_config
 from fsdp_turbo.ops.sinkhorn_momentum import sinkhorn_momentum
-from fsdp_turbo.ops.sinkhorn_momentum._ascendc.build import load_extension
+from fsdp_ascendc.build import load_extension
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from sinkhorn_update import update
 from tile_kernels.config import get_num_vec_cores

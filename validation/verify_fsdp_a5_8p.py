@@ -9,7 +9,9 @@ from statistics import median
 def verify(path):
     run = json.loads(path.read_text())
     ranks = run["ranks"]
-    assert run["passed"] and len(ranks) == 8 and (run["steps"], run["warmup"]) == (5, 2)
+    steps = run["steps"]
+    measured = steps - run["warmup"]
+    assert run["passed"] and len(ranks) == 8 and measured > 0 and run["warmup"] == 2
     assert run["model_args"]["n_layers"] == 10 and run["model_args"]["engram_num_embeddings"] == [384006168]
     assert all(run["distributed"][p + "_parallel_size"] == 8 for p in ("fully_shard", "expert", "vocab"))
     assert run["recipe"]["clip_grad"] == 1.0
@@ -21,9 +23,9 @@ def verify(path):
         assert rank["local_rows"] == 48_001_024 and rank["weight_bytes"] == 48_001_024 * 256 * 2
         assert rank["state_bytes"] == {k: rank["weight_bytes"] * 2 for k in states}
         assert rank["audit"]["used"].get("sinkhorn_momentum", {}).get("backend") == backend
-        assert [step[0] for step in rank["history"]] == list(range(1, 6))
-        assert len(rank["rows"]) == 5 and all(0 <= row[0] <= rank["local_rows"] for row in rank["rows"])
-        assert [row["step"] for row in rank["records"]] == [3, 4, 5]
+        assert [step[0] for step in rank["history"]] == list(range(1, steps + 1))
+        assert len(rank["rows"]) == steps and all(0 <= row[0] <= rank["local_rows"] for row in rank["rows"])
+        assert [row["step"] for row in rank["records"]] == list(range(3, steps + 1))
         for step, loss, norm in rank["history"]:
             assert math.isfinite(loss) and math.isfinite(norm)
             if step > 2:
@@ -32,12 +34,12 @@ def verify(path):
                 assert 0 < row["table_ms"] <= row["step_ms"]
         assert math.isclose(sum(row["step_ms"] for row in rank["records"]), rank["elapsed_ms"])
     result = run["summary"]
-    assert math.isclose(result["mean_ms"], max(r["elapsed_ms"] for r in ranks) / 3)
+    assert math.isclose(result["mean_ms"], max(r["elapsed_ms"] for r in ranks) / measured)
     for key in ("allocated", "reserved"):
         assert result[key + "_gb"] == max(row[key] for r in ranks for row in r["records"]) / 1e9
     for key in ("step_ms", "table_ms"):
-        slowest = [max(r["records"][i][key] for r in ranks) for i in range(3)]
-        assert result[key] == [median(slowest), max(slowest)]
+        slowest = [max(r["records"][i][key] for r in ranks) for i in range(measured)]
+        assert result[key] == [median(slowest), sorted(slowest)[math.ceil(measured * .95) - 1]]
     print(path.name, result, "final loss:", ranks[0]["history"][-1][1])
     return run
 
@@ -45,19 +47,20 @@ def verify(path):
 def verify_updates(path, runs):
     check = json.loads(path.read_text())
     assert check["passed"] and "summary" not in check
-    match, = [r for r in runs if r["ops"].get("sinkhorn_momentum") == "ascendc"]
+    steps = check["steps"]
+    match, = [r for r in runs if r["ops"] == check["ops"]]
     for key in match.keys() - {"summary", "ranks"}:
         assert match[key] == check[key], key
     ranks = check["same_gradient_checks"]
     assert len(ranks) == 8
     for rank, expected in zip(ranks, match["ranks"]):
-        assert [item["step"] for item in rank] == list(range(1, 6))
+        assert [item["step"] for item in rank] == list(range(1, steps + 1))
         assert [[item["rows"]] for item in rank] == expected["rows"]
         for item in rank:
             assert 0 <= item["zero_kept"] <= item["zero_rows"] <= item["rows"]
             assert 0 <= item["kept"] - item["zero_kept"] <= item["rows"] - item["zero_rows"]
     for key in ("rows", "zero_rows", "kept", "zero_kept"):
-        print(key, [sum(r[i][key] for r in ranks) for i in range(5)])
+        print(key, [sum(r[i][key] for r in ranks) for i in range(steps)])
 
 
 def main():
@@ -69,7 +72,7 @@ def main():
     first = runs[0]
     for other in runs[1:]:
         for key in ("model_args", "seed", "recipe", "distributed", "a5_yaml_sha256", "dataset_sha256",
-                    "commit", "hccl_algo", "cards"):
+                    "commit", "hccl_algo", "cards", "steps", "warmup"):
             assert first[key] == other[key], key
         assert {k: v for k, v in first["ops"].items() if k != "sinkhorn_momentum"} == {
             k: v for k, v in other["ops"].items() if k != "sinkhorn_momentum"}

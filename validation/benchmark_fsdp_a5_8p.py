@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from benchmark_fsdp_a5_trainer import MeasuredTrainer, gather, register_deepseek_reference, summarize, visible_devices
+from benchmark_fsdp_a5_trainer import MeasuredTrainer, gather, register_experiment_backend, summarize, visible_devices
 import fsdp_turbo
 import torch
 import torch.distributed as dist
@@ -60,13 +60,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--sinkhorn", action="store_true")
     parser.add_argument("--check-updates", action="store_true", help="Replay the same gradients; omit timings")
-    parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
+    parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang", "triton"), default="ascendc")
     args = parser.parse_args()
-    if args.check_updates and not (args.sinkhorn and args.sinkhorn_backend == "ascendc"):
+    if args.check_updates and not (args.sinkhorn and args.sinkhorn_backend != "tilelang"):
         parser.error("--check-updates requires the fused Sinkhorn run")
-    args.warmup, args.steps = 2, 5
+    args.warmup = 2
+    if args.steps <= args.warmup:
+        parser.error("Expected at least one measured step after warmup")
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 8:
         parser.error("Expected eight ranks and a fresh output file")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
@@ -78,8 +81,7 @@ def main():
     recipe["model"].update(config_path=str(shape), model_name_or_path=str(args.checkpoint),
                            tokenizer_name_or_path=str(args.checkpoint))
     if args.sinkhorn:
-        if args.sinkhorn_backend == "tilelang":
-            register_deepseek_reference()
+        register_experiment_backend(args.sinkhorn_backend)
         recipe["ops"]["sinkhorn_momentum"] = args.sinkhorn_backend
     recipe["run"]["max_steps"] = args.steps
     recipe["data"]["dataset_path"] = str(args.dataset)

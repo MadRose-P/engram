@@ -1,0 +1,172 @@
+{
+  "ac_2_360_ptb_4": {
+    "warmup_end": "11:10:36",
+    "training_end": "11:11:25",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ac_2_48_random_32_mesh": {
+    "warmup_end": "11:37:57",
+    "training_end": "11:38:06",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ac_4_360_ptb_4": {
+    "warmup_end": "10:44:36",
+    "training_end": "10:45:24",
+    "conflict_samples": [
+      "10:43:13",
+      "10:43:21",
+      "10:43:29",
+      "10:43:37",
+      "10:43:46",
+      "10:43:54",
+      "10:44:02",
+      "10:44:13",
+      "10:44:22",
+      "10:44:30",
+      "10:44:38",
+      "10:44:47",
+      "10:44:55",
+      "10:45:03",
+      "10:45:11",
+      "10:45:19",
+      "10:45:28",
+      "10:45:36",
+      "10:45:48"
+    ],
+    "during_measurement": true
+  },
+  "ac_4_360_ptb_4_clean": {
+    "warmup_end": "11:54:50",
+    "training_end": "11:55:37",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ac_4_48_random_32": {
+    "warmup_end": "11:21:31",
+    "training_end": "11:21:38",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ac_4_48_random_32_mesh": {
+    "warmup_end": "11:48:12",
+    "training_end": "11:48:19",
+    "conflict_samples": [
+      "11:46:43"
+    ],
+    "during_measurement": false
+  },
+  "adam_4_360_ptb_4": {
+    "warmup_end": "10:52:35",
+    "training_end": "10:53:21",
+    "conflict_samples": [
+      "10:50:55",
+      "10:51:26",
+      "10:51:42"
+    ],
+    "during_measurement": false
+  },
+  "ds_2_360_ptb_4": {
+    "warmup_end": "11:03:45",
+    "training_end": "11:04:35",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ds_2_48_random_32_mesh": {
+    "warmup_end": "11:34:34",
+    "training_end": "11:34:43",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ds_4_360_ptb_4": {
+    "warmup_end": "10:41:05",
+    "training_end": "10:41:51",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ds_4_48_random_32": {
+    "warmup_end": "11:18:32",
+    "training_end": "11:18:40",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ds_4_48_random_32_mesh": {
+    "warmup_end": "11:40:43",
+    "training_end": "11:40:50",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "ds_4_48_random_32_mesh_repeat": {
+    "warmup_end": "12:10:21",
+    "training_end": "12:10:28",
+    "conflict_samples": [
+      "12:08:38",
+      "12:08:46",
+      "12:08:54",
+      "12:09:02",
+      "12:09:11",
+      "12:09:19",
+      "12:09:27",
+      "12:09:35",
+      "12:09:43",
+      "12:09:51",
+      "12:09:59",
+      "12:10:07",
+      "12:10:15",
+      "12:10:23",
+      "12:10:32",
+      "12:10:40",
+      "12:10:51"
+    ],
+    "during_measurement": true
+  },
+  "tr_2_360_ptb_4": {
+    "warmup_end": "10:57:10",
+    "training_end": "10:58:00",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_2_48_random_32_mesh": {
+    "warmup_end": "11:31:05",
+    "training_end": "11:31:14",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_24_ptb_4_shadow": {
+    "warmup_end": "11:58:12",
+    "training_end": "11:58:16",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_360_ptb_4": {
+    "warmup_end": "10:37:53",
+    "training_end": "10:38:39",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_360_ptb_4_repeat": {
+    "warmup_end": "10:48:28",
+    "training_end": "10:49:16",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_48_random_32": {
+    "warmup_end": "11:14:20",
+    "training_end": "11:14:26",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_48_random_32_mesh": {
+    "warmup_end": "11:51:14",
+    "training_end": "11:51:24",
+    "conflict_samples": [],
+    "during_measurement": false
+  },
+  "tr_4_48_random_32_mesh_repeat": {
+    "warmup_end": "12:06:59",
+    "training_end": "12:07:06",
+    "conflict_samples": [],
+    "during_measurement": false
+  }
+}

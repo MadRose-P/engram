@@ -44,11 +44,12 @@ def main():
     unique = hashed.unique()
     print("Unique rows for all positions after masking:", unique.numel())
     for path in args.reports:
-        ranks = json.loads(path.read_text())["ranks"]
+        run = json.loads(path.read_text())
+        ranks = run["ranks"]
         assert len(ranks) == 8 and len({rank["local_rows"] for rank in ranks}) == 1
         counts = (unique // ranks[0]["local_rows"]).bincount(minlength=8).tolist()
         assert len(counts) == len(ranks)
-        assert all(rank["rows"] == [[count]] * 5 for rank, count in zip(ranks, counts))
+        assert all(rank["rows"] == [[count]] * run["steps"] for rank, count in zip(ranks, counts))
         print(path.name, "matched each step:", counts)
 
 

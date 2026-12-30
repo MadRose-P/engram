@@ -76,9 +76,9 @@ def checkpoint_arrays(checkpoint, source_layer):
     return array('weight', 'F8_E4M3'), array('scale', 'F8_E8M0')
 
 
-def initialize_table(table, checkpoint, source_layer, out=None):
+def initialize_table(table, checkpoint, source_layer, out=None, *, source_start=None):
     weights, scales = checkpoint_arrays(checkpoint, source_layer)
-    start = len(weights) * dist.get_rank() // dist.get_world_size()
+    start = len(weights) * dist.get_rank() // dist.get_world_size() if source_start is None else source_start
     for offset in range(0, table.local_rows, 8192):
         end = min(offset + 8192, table.local_rows)
         rows = slice(start + offset, start + end)

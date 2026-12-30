@@ -44,6 +44,13 @@ def register_deepseek_reference() -> None:
     register_op("sinkhorn_momentum", "tilelang", devices=("npu",))(official_tilelang)
 
 
+def register_experiment_backend(backend):
+    if backend == "ascendc":
+        import fsdp_ascendc  # noqa: F401
+    elif backend == "tilelang":
+        register_deepseek_reference()
+
+
 class MeasuredTrainer(DeepseekV41Trainer):
     """Measure the native loop without reimplementing an optimizer step."""
 
@@ -100,6 +107,11 @@ class PTBTrainer(MeasuredTrainer):
     def build_tokenizer(self):
         vocab, splits = corpus(self.args.ptb)
         self.tokens = splits["train"]
+        if self.args.input == "random":
+            rng = torch.Generator().manual_seed(self.args.seed)
+            size = self.args.steps * self.args.batch * self.args.length * dist.get_world_size() + 1
+            self.tokens = torch.randint(len(vocab), (size,), generator=rng)
+        self.input_sha256 = digest(self.tokens[:self.args.steps * self.args.batch * self.args.length * 4 + 1])
         tokenizer, model_args = ptb_model_args(self.args, vocab, storage="elastic_buffer")
         self._cached_model_args = replace(model_args, weight_grad_tile_mb=self.config.memory.weight_grad_tile_mb)
         return tokenizer
@@ -126,7 +138,8 @@ def load_recipe(args, root):
     recipe["run"]["profile"]["enabled"] = False
     recipe["data"].update(is_multimodal=False, batch_size=args.batch, max_seq_length=args.length+1, num_workers=0)
     plan = recipe["distributed"]
-    plan.update(fully_shard_parallel_size=4, expert_parallel_size=4, vocab_parallel_size=4)
+    plan.update(fully_shard_parallel_size=4, expert_parallel_size=4, vocab_parallel_size=args.vp,
+                vocab_data_parallel_size=4 // args.vp)
     fsdp = plan["fsdp_plan"]
     for module in ("model.vision", "model.aligner"):
         fsdp["apply_modules"].pop(module)
@@ -146,23 +159,27 @@ def main():
     p.add_argument("--ptb", type=Path, required=True)
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
+    p.add_argument("--vp", type=int, choices=(2, 4), default=4)
+    p.add_argument("--batch", type=int, default=4)
+    p.add_argument("--length", type=int, default=128)
+    p.add_argument("--input", choices=("ptb", "random"), default="ptb")
     p.add_argument("--steps", type=int, default=36)
-    p.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang"), default="ascendc")
+    p.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang", "triton"), default="triton")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--original-attention", action="store_true",
                    help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
     p.set_defaults(seed=1541, rows=3_000_000, warmup=6, batch=4, length=128)
     args = p.parse_args(sys.argv[2:])
-    if args.shadow and (not args.sinkhorn or args.sinkhorn_backend != "ascendc"):
-        p.error("--shadow requires --sinkhorn with Ascend C")
+    if args.shadow and (not args.sinkhorn or args.sinkhorn_backend == "tilelang"):
+        p.error("--shadow requires a fused Sinkhorn run")
     if args.steps <= args.warmup:
         p.error("Expected at least one measured step")
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 4:
         p.error("Expected four ranks and a fresh output path")
     root = Path(fsdp_turbo.__file__).resolve().parents[1]
-    if args.sinkhorn and args.sinkhorn_backend == "tilelang":
-        register_deepseek_reference()
+    if args.sinkhorn:
+        register_experiment_backend(args.sinkhorn_backend)
     commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     trainer = PTBTrainer(load_recipe(args, root), args)
     try:
@@ -172,9 +189,10 @@ def main():
         if type(opt.sparse_optimizer).__name__ != expected or [t.layer_id for t in opt.tables] != [1, 4]:
             raise RuntimeError(f"Expected {expected} on layers 1 and 4")
         for t in opt.tables:
-            if t.local_rows != 3_000_320 or t.mesh.get_local_rank() != dist.get_rank():
+            if (t.local_rows != 12_001_280 // args.vp or t.mesh.size() != args.vp
+                    or t._replica_size != 4 // args.vp):
                 raise RuntimeError("Unexpected VP placement")
-        spans = [initialize_table(t, args.checkpoint, layer) for t, layer in zip(opt.tables, (1, 14), strict=True)]
+        spans = [initialize_table(t, args.checkpoint, layer, source_start=t.row_start) for t, layer in zip(opt.tables, (1, 14), strict=True)]
         initial = [digest(t.weight) for t in opt.tables]
         trainer.train()
         if args.sinkhorn:
@@ -201,13 +219,20 @@ def main():
                             shadow_checks=getattr(trainer, "shadow_checks", []),
                             reserved=trainer.reserved, tables=checks, source_ranges=spans, audit=trainer.audit,
                             cpus=sorted(os.sched_getaffinity(0))))
+        if args.vp == 2:
+            for r in ranks:
+                peers = [x for x in ranks if x["source_ranges"] == r["source_ranges"]]
+                assert len(peers) == 2 and all(x["tables"] == r["tables"] for x in peers)
+                assert all(x["row_counts"] == r["row_counts"] for x in peers)
         if not dist.get_rank():
             summary = None if args.shadow else summarize(dict(ranks=ranks), 0)
             source = root / "fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py"
             report = dict(commit=commit, a5_yaml_sha256=args.yaml_hash, seed=args.seed, depth=6,
                           sinkhorn_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None,
-                          layers=[1, 4], steps=args.steps, warmup=args.warmup, rows_per_rank=3_000_320,
-                          cards=visible_devices(), device=torch.accelerator.get_device_name(), targets_per_step=2048,
+                          layers=[1, 4], steps=args.steps, warmup=args.warmup, rows_per_rank=opt.tables[0].local_rows,
+                          input_kind=args.input, input_sha256=trainer.input_sha256,
+                          batch=args.batch, length=args.length, vp=args.vp, replicas=4 // args.vp,
+                          cards=visible_devices(), device=torch.accelerator.get_device_name(), targets_per_step=4 * args.batch * args.length,
                           python=sys.version.split()[0], torch=torch.__version__, torch_npu=version("torch-npu"),
                           packages={k: version(k) for k in ("transformers", "triton-ascend", "cann-ops-transformer")},
                           train_sha256=hashlib.sha256((args.ptb / "ptb.train.txt").read_bytes()).hexdigest(),

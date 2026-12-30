@@ -16,7 +16,7 @@ import torch
 import torch.distributed as dist
 from fsdp_turbo.ops.registry import set_ops_backend_config
 from fsdp_turbo.ops.sinkhorn_momentum import sinkhorn_momentum
-from fsdp_turbo.ops.sinkhorn_momentum._ascendc.build import load_extension
+from fsdp_ascendc.build import load_extension
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from sinkhorn_update import update
 import sinkhorn_tilelang_recompute as adapters

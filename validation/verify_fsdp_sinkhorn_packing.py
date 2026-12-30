@@ -9,6 +9,7 @@ import torch.distributed as dist
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.ops.registry import set_ops_backend_config
 from fsdp_turbo.ops.sinkhorn_momentum import sinkhorn_momentum
+import fsdp_ascendc  # noqa: F401
 from sinkhorn_update import update
 
 
