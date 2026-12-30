@@ -61,13 +61,16 @@ def main():
     for name in ("checkpoint", "dataset", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--steps", type=int, default=5)
+    parser.add_argument("--timing", choices=("operator", "parts", "collectives"))
     parser.add_argument("--sinkhorn", action="store_true")
     parser.add_argument("--check-updates", action="store_true", help="Replay the same gradients; omit timings")
     parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang", "triton"), default="ascendc")
     args = parser.parse_args()
     if args.check_updates and not (args.sinkhorn and args.sinkhorn_backend != "tilelang"):
         parser.error("--check-updates requires the fused Sinkhorn run")
-    args.warmup = 2
+    args.warmup = 10 if args.timing else 2
+    if args.timing and (args.check_updates or not args.sinkhorn or (args.steps - args.warmup) % 4):
+        parser.error("Timed runs require Sinkhorn and complete four-step cycles after ten warmup steps")
     if args.steps <= args.warmup:
         parser.error("Expected at least one measured step after warmup")
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 8:
@@ -100,7 +103,14 @@ def main():
         assert type(opt.sparse_optimizer).__name__ == expected
         if args.check_updates:
             checks = check_updates(opt.sparse_optimizer, table)
+        if args.timing:
+            trainer.timer.anchor()
         trainer.train()
+        if args.timing:
+            trainer.timer.anchor()
+            trainer.timer.close(opt.sparse_optimizer)
+            for record, timings in zip(trainer.records, trainer.timer.results()[args.warmup:], strict=True):
+                record["markers"] = timings
         state = opt.sparse_optimizer.state[table.weight]
         assert state["step"] == args.steps and table.pending_sparse_grad() is None
         if args.sinkhorn:
@@ -109,6 +119,7 @@ def main():
         assert all(math.isfinite(r[k]) for r in trainer.records for k in ("loss", "grad_norm"))
         assert len(trainer.row_counts) == args.steps and all(len(rows) == 1 for rows in trainer.row_counts)
         ranks = gather(dict(records=trainer.records, history=trainer.history, rows=trainer.row_counts,
+                            calibration=trainer.timer.calibration if args.timing else None,
                             elapsed_ms=trainer.elapsed, allocated=trainer.allocated, weight_bytes=table.weight.nbytes,
                             reserved=trainer.reserved, audit=trainer.audit, local_rows=table.local_rows,
                             state_bytes={k: t.nbytes for k, t in state.items() if isinstance(t, torch.Tensor)}))
@@ -121,7 +132,7 @@ def main():
                           a5_yaml_sha256=hashlib.sha256(src.read_bytes()).hexdigest(), model_args=model_args,
                           dataset_sha256=hashlib.sha256(args.dataset.read_bytes()).hexdigest(),
                           seed=recipe["run"]["seed"], distributed=recipe["distributed"], recipe=recipe["optimizer"],
-                          steps=args.steps, warmup=args.warmup, cards=visible_devices(), optimizer=expected,
+                          steps=args.steps, warmup=args.warmup, timing=args.timing, cards=visible_devices(), optimizer=expected,
                           ops=recipe["ops"], hccl_algo=os.getenv("HCCL_ALGO", "default"),
                           summary=summarize(dict(ranks=ranks), 0), ranks=ranks, passed=True)
             if args.check_updates:

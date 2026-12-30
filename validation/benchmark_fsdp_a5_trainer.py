@@ -56,7 +56,8 @@ class MeasuredTrainer(DeepseekV41Trainer):
             self.table_start = perf_counter_ns()
 
         def finish(*_):
-            self.table_ms = (perf_counter_ns() - self.table_start) / 1e6
+            self.table_end = perf_counter_ns()
+            self.table_ms = (self.table_end - self.table_start) / 1e6
 
         opt.sparse_optimizer.register_step_pre_hook(start)
         opt.sparse_optimizer.register_step_post_hook(finish)
@@ -66,6 +67,9 @@ class MeasuredTrainer(DeepseekV41Trainer):
         if getattr(self.args, "paired", False):
             from paired_sinkhorn_training import attach_pairs
             self.pairs = attach_pairs(opt)
+        if getattr(self.args, "timing", None):
+            from sinkhorn_training_timer import TrainingTimer
+            self.timer = TrainingTimer(opt.sparse_optimizer, self.args.timing, self.args.steps)
         return opt
 
     def _on_log_step(self, loss, grad_norm, aux_loss=None, indexer_kl=None):
@@ -85,6 +89,8 @@ class MeasuredTrainer(DeepseekV41Trainer):
                                      allocated=torch.accelerator.max_memory_allocated(),
                                      reserved=torch.accelerator.max_memory_reserved(),
                                      loss=float(loss), grad_norm=float(grad_norm), table_ms=self.table_ms))
+            if getattr(self.args, "timing", None):
+                self.records[-1].update(table_end_ns=self.table_end, step_end_ns=stop)
             self.prev = stop
             self.elapsed = (stop-self.start)/1e6
             if self._global_step == self.args.steps:
@@ -150,6 +156,7 @@ def main():
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
     p.add_argument("--paired", action="store_true", help="Compare three host optimizers; step timings invalid")
+    p.add_argument("--timing", choices=("operator", "parts"), help="Alternate unmarked and timed training steps")
     p.add_argument("--vp", type=int, choices=(2, 4), default=4)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--length", type=int, default=128)
@@ -162,6 +169,8 @@ def main():
                    help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
     p.set_defaults(seed=1541, rows=3_000_000, warmup=6, batch=4, length=128)
     args = p.parse_args(sys.argv[2:])
+    if args.timing and (not args.sinkhorn or args.paired or args.shadow or (args.steps - args.warmup) % 4):
+        p.error("--timing requires a standalone Sinkhorn run with complete four-step cycles after warmup")
     if args.shadow and (not args.sinkhorn or args.sinkhorn_backend == "tilelang"):
         p.error("--shadow requires a fused Sinkhorn run")
     if args.paired:
@@ -191,6 +200,10 @@ def main():
         spans = [initialize_table(t, args.checkpoint, layer, source_start=t.row_start) for t, layer in zip(opt.tables, (1, 14), strict=True)]
         initial = [digest(t.weight) for t in opt.tables]
         trainer.train()
+        if args.timing:
+            trainer.timer.close(opt.sparse_optimizer)
+            for record, timings in zip(trainer.records, trainer.timer.results()[args.warmup:], strict=True):
+                record["markers"] = timings
         if args.sinkhorn:
             checks = []
             assert trainer.audit["used"]["sinkhorn_momentum"]["backend"] == args.sinkhorn_backend
@@ -240,7 +253,7 @@ def main():
                           optimizer=type(opt).__name__, sparse_optimizer=type(opt.sparse_optimizer).__name__,
                           ops=args.recipe["ops"], distributed=args.recipe["distributed"],
                           recipe=args.recipe["optimizer"], storage=args.recipe["model"]["engram_storage_backend"],
-                          summary=summary, ranks=ranks, passed=True)
+                          timing=args.timing, summary=summary, ranks=ranks, passed=True)
         # Release mappings while the pinned tensors and their process groups
         # still exist. Nothing after train() contributes to the timing window.
         torch.accelerator.synchronize()

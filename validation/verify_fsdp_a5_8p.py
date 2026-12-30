@@ -11,7 +11,8 @@ def verify(path):
     ranks = run["ranks"]
     steps = run["steps"]
     measured = steps - run["warmup"]
-    assert run["passed"] and len(ranks) == 8 and measured > 0 and run["warmup"] == 2
+    assert run["passed"] and len(ranks) == 8 and measured > 0
+    assert run["warmup"] == (10 if run.get("timing") else 2)
     assert run["model_args"]["n_layers"] == 10 and run["model_args"]["engram_num_embeddings"] == [384006168]
     assert all(run["distributed"][p + "_parallel_size"] == 8 for p in ("fully_shard", "expert", "vocab"))
     assert run["recipe"]["clip_grad"] == 1.0
@@ -25,11 +26,11 @@ def verify(path):
         assert rank["audit"]["used"].get("sinkhorn_momentum", {}).get("backend") == backend
         assert [step[0] for step in rank["history"]] == list(range(1, steps + 1))
         assert len(rank["rows"]) == steps and all(0 <= row[0] <= rank["local_rows"] for row in rank["rows"])
-        assert [row["step"] for row in rank["records"]] == list(range(3, steps + 1))
+        assert [row["step"] for row in rank["records"]] == list(range(run["warmup"] + 1, steps + 1))
         for step, loss, norm in rank["history"]:
             assert math.isfinite(loss) and math.isfinite(norm)
-            if step > 2:
-                row = rank["records"][step - 3]
+            if step > run["warmup"]:
+                row = rank["records"][step - run["warmup"] - 1]
                 assert (loss, norm) == (row["loss"], row["grad_norm"])
                 assert 0 < row["table_ms"] <= row["step_ms"]
         assert math.isclose(sum(row["step_ms"] for row in rank["records"]), rank["elapsed_ms"])
