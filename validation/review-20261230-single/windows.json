@@ -1,0 +1,59 @@
+{
+  "ac_4_48_random_140": {
+    "start": "15:11:31",
+    "end": "15:11:43",
+    "warnings": [
+      "15:10:08"
+    ],
+    "during": false
+  },
+  "ac_4_48_random_32": {
+    "start": "14:59:40",
+    "end": "14:59:47",
+    "warnings": [],
+    "during": false
+  },
+  "ds_4_48_random_140": {
+    "start": "15:05:27",
+    "end": "15:05:39",
+    "warnings": [],
+    "during": false
+  },
+  "ds_4_48_random_32": {
+    "start": "14:56:56",
+    "end": "14:57:02",
+    "warnings": [
+      "14:55:55",
+      "14:56:26",
+      "14:56:34",
+      "14:56:42"
+    ],
+    "during": false
+  },
+  "paired": {
+    "start": "15:16:38",
+    "end": "15:17:12",
+    "warnings": [
+      "15:14:52"
+    ],
+    "during": false
+  },
+  "tr_4_24_ptb_4_shadow": {
+    "start": "15:02:34",
+    "end": "15:02:37",
+    "warnings": [],
+    "during": false
+  },
+  "tr_4_48_random_140": {
+    "start": "15:08:31",
+    "end": "15:08:43",
+    "warnings": [],
+    "during": false
+  },
+  "tr_4_48_random_32": {
+    "start": "14:54:00",
+    "end": "14:54:07",
+    "warnings": [],
+    "during": false
+  }
+}

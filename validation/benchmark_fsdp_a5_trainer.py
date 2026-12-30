@@ -31,24 +31,11 @@ from compare_sinkhorn_placement import gather
 from validate_sinkhorn_ptb import batches, corpus, digest, initialize_table, ptb_model_args
 
 
-def register_deepseek_reference() -> None:
-    """Expose the reference update only to the benchmark process."""
-    from fsdp_turbo.ops.registry import register_op
-
-    def official_tilelang(weight, momentum, grad, step, global_rows, group):
-        from sinkhorn_update import update
-
-        return update(weight, momentum, grad, backend="official", group=group,
-                      global_rows=global_rows, weight_step=step)
-
-    register_op("sinkhorn_momentum", "tilelang", devices=("npu",))(official_tilelang)
-
-
 def register_experiment_backend(backend):
     if backend == "ascendc":
         import fsdp_ascendc  # noqa: F401
     elif backend == "tilelang":
-        register_deepseek_reference()
+        import fsdp_deepseek  # noqa: F401
 
 
 class MeasuredTrainer(DeepseekV41Trainer):
@@ -76,6 +63,9 @@ class MeasuredTrainer(DeepseekV41Trainer):
         if getattr(self.args, "shadow", False):
             from verify_host_sinkhorn_update import attach_shadow
             self.shadow_checks = attach_shadow(opt)
+        if getattr(self.args, "paired", False):
+            from paired_sinkhorn_training import attach_pairs
+            self.pairs = attach_pairs(opt)
         return opt
 
     def _on_log_step(self, loss, grad_norm, aux_loss=None, indexer_kl=None):
@@ -159,6 +149,7 @@ def main():
     p.add_argument("--ptb", type=Path, required=True)
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
+    p.add_argument("--paired", action="store_true", help="Compare three host optimizers; step timings invalid")
     p.add_argument("--vp", type=int, choices=(2, 4), default=4)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--length", type=int, default=128)
@@ -173,6 +164,11 @@ def main():
     args = p.parse_args(sys.argv[2:])
     if args.shadow and (not args.sinkhorn or args.sinkhorn_backend == "tilelang"):
         p.error("--shadow requires a fused Sinkhorn run")
+    if args.paired:
+        if args.shadow or not args.sinkhorn or args.sinkhorn_backend != "triton":
+            p.error("--paired requires a Triton run without --shadow")
+        for backend in ("tilelang", "ascendc"):
+            register_experiment_backend(backend)
     if args.steps <= args.warmup:
         p.error("Expected at least one measured step")
     if args.output.exists() or int(os.environ["WORLD_SIZE"]) != 4:
@@ -217,6 +213,7 @@ def main():
         ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
                             history=trainer.history, row_counts=trainer.row_counts,
                             shadow_checks=getattr(trainer, "shadow_checks", []),
+                            pairs=getattr(trainer, "pairs", []),
                             reserved=trainer.reserved, tables=checks, source_ranges=spans, audit=trainer.audit,
                             cpus=sorted(os.sched_getaffinity(0))))
         if args.vp == 2:
@@ -225,7 +222,7 @@ def main():
                 assert len(peers) == 2 and all(x["tables"] == r["tables"] for x in peers)
                 assert all(x["row_counts"] == r["row_counts"] for x in peers)
         if not dist.get_rank():
-            summary = None if args.shadow else summarize(dict(ranks=ranks), 0)
+            summary = None if args.shadow or args.paired else summarize(dict(ranks=ranks), 0)
             source = root / "fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py"
             report = dict(commit=commit, a5_yaml_sha256=args.yaml_hash, seed=args.seed, depth=6,
                           sinkhorn_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None,
