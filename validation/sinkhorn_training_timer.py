@@ -3,7 +3,7 @@ import ast
 from importlib import import_module
 import inspect
 from textwrap import dedent
-from time import perf_counter_ns
+from time import perf_counter_ns, thread_time_ns
 
 import torch
 from fsdp_turbo.models.deepseek.deepseek_v41.engram import sinkhorn_optimizer as module
@@ -72,6 +72,28 @@ def _stamp(optimizer, host, event=None):
     timer.clock[host] = perf_counter_ns()
 
 
+class _Launch:
+    """Time host submission and the corresponding stream interval independently."""
+
+    def __init__(self, timer, kernel, name):
+        self.timer, self.kernel, self.name = timer, kernel, name
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def call(*args, **kwargs):
+            timer, name = self.timer, self.name
+            timer.current[name + "_in"].record()
+            start = perf_counter_ns()
+            cpu = thread_time_ns()
+            result = launch(*args, **kwargs)
+            timer.clock[name + "_cpu"] = (thread_time_ns() - cpu) / 1e6
+            timer.clock[name + "_wall"] = (perf_counter_ns() - start) / 1e6
+            timer.current[name + "_out"].record()
+            return result
+        return call
+
+
 class TrainingTimer:
     def __init__(self, optimizer, mode, steps):
         self.mode = mode
@@ -87,10 +109,14 @@ class TrainingTimer:
         fields = ("op_start", "op_end")
         if mode == "parts":
             fields += ("w_start", "w_end", "mg_start", "return_end")
-        if mode == "collectives":
+        if mode in ("collectives", "probe"):
             self.balance = import_module("fsdp_turbo.ops.sinkhorn_momentum._balance")
             self.reduce = self.balance._sum
             fields += tuple(f"{i}_{edge}" for i in range(6) for edge in ("in", "out"))
+        if mode == "probe":
+            self.backend = import_module("fsdp_turbo.ops.sinkhorn_momentum.sinkhorn_momentum_triton")
+            self.probes = {k: _Launch(self, getattr(self.backend, "_" + k), k) for k in ("prepare", "writeback")}
+            fields += tuple(f"{k}_{edge}" for k in self.probes for edge in ("in", "out"))
         # Allocate and initialize every event before the first warm-up step.
         self.slots = [{key: torch.npu.Event(enable_timing=True) for key in fields}
                       for _ in range(steps * len(optimizer.tables))]
@@ -117,15 +143,21 @@ class TrainingTimer:
 
     def marked(self, *args):
         self.next_table()
-        if self.mode == "collectives":
+        if self.mode == "probe":
+            for k, probe in self.probes.items():
+                setattr(self.backend, "_" + k, probe)
+        if self.mode in ("collectives", "probe"):
             self.round = 0
             self.balance._sum = self.measured_sum
         self.current["op_start"].record()
         try:
             result = self.original(*args)
         finally:
-            if self.mode == "collectives":
+            if self.mode in ("collectives", "probe"):
                 self.balance._sum = self.reduce
+            if self.mode == "probe":
+                for k, probe in self.probes.items():
+                    setattr(self.backend, "_" + k, probe.kernel)
         self.current["op_end"].record()
         return result
 
@@ -183,11 +215,17 @@ class TrainingTimer:
             if self.anchors:
                 data["op_start_ns"] = host_ns(events["op_start"])
                 data["op_end_ns"] = host_ns(events["op_end"])
-            if self.mode == "collectives":
+            if self.mode in ("collectives", "probe"):
                 data["reductions"] = [
                     dict(count=1 if i == 0 else 256, submit_ns=host[f"{i}_submit_ns"],
                          arrival_ns=host_ns(events[f"{i}_in"]), done_ns=host_ns(events[f"{i}_out"]),
                          interval_ms=elapsed(f"{i}_in", f"{i}_out")) for i in range(6)]
+            if self.mode == "probe":
+                for name, start, end in (("prepare", "op_start", "0_in"), ("writeback", "5_out", "op_end")):
+                    data[name] = dict(before=elapsed(start, name + "_in"),
+                                      stream=elapsed(name + "_in", name + "_out"),
+                                      after=elapsed(name + "_out", end),
+                                      submit=host[name + "_wall"], cpu=host[name + "_cpu"])
             if self.mode == "parts":
                 data.update(w_h2d=elapsed("w_start", "w_end"), mg_h2d=elapsed("mg_start", "op_start"),
                             select_d2h=elapsed("op_end", "return_end"))

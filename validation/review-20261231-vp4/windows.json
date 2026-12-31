@@ -1,0 +1,289 @@
+{
+  "ds_plain1": {
+    "cards": "4,5,6,7",
+    "start_step6": "10:47:38",
+    "end_step90": "10:48:02",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "tr_plain1b": {
+    "cards": "1,2,3,4",
+    "start_step6": "11:35:48",
+    "end_step90": "11:36:10",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "ds_collectives": {
+    "cards": "1,3,5,6",
+    "start_step6": "11:02:45",
+    "end_step90": "11:03:06",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "tr_collectives": {
+    "cards": "0,1,2,3",
+    "start_step6": "11:11:20",
+    "end_step90": "11:11:47",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "ds_parts": {
+    "cards": "0,1,2,3",
+    "start_step6": "11:26:21",
+    "end_step90": "11:26:56",
+    "concurrent_process_observations": [
+      {
+        "time": "11:26:25",
+        "card": "0"
+      },
+      {
+        "time": "11:26:25",
+        "card": "1"
+      },
+      {
+        "time": "11:26:25",
+        "card": "2"
+      },
+      {
+        "time": "11:26:25",
+        "card": "3"
+      },
+      {
+        "time": "11:26:33",
+        "card": "0"
+      },
+      {
+        "time": "11:26:33",
+        "card": "1"
+      },
+      {
+        "time": "11:26:33",
+        "card": "2"
+      },
+      {
+        "time": "11:26:33",
+        "card": "3"
+      },
+      {
+        "time": "11:26:40",
+        "card": "0"
+      },
+      {
+        "time": "11:26:40",
+        "card": "1"
+      },
+      {
+        "time": "11:26:40",
+        "card": "2"
+      },
+      {
+        "time": "11:26:40",
+        "card": "3"
+      },
+      {
+        "time": "11:26:48",
+        "card": "0"
+      },
+      {
+        "time": "11:26:48",
+        "card": "1"
+      },
+      {
+        "time": "11:26:48",
+        "card": "2"
+      },
+      {
+        "time": "11:26:48",
+        "card": "3"
+      },
+      {
+        "time": "11:26:55",
+        "card": "0"
+      },
+      {
+        "time": "11:26:55",
+        "card": "1"
+      },
+      {
+        "time": "11:26:55",
+        "card": "2"
+      },
+      {
+        "time": "11:26:55",
+        "card": "3"
+      }
+    ],
+    "clean_timing_window": false
+  },
+  "tr_parts": {
+    "cards": "0,2,3,4",
+    "start_step6": "11:21:22",
+    "end_step90": "11:21:50",
+    "concurrent_process_observations": [
+      {
+        "time": "11:21:25",
+        "card": "0"
+      },
+      {
+        "time": "11:21:25",
+        "card": "2"
+      },
+      {
+        "time": "11:21:25",
+        "card": "3"
+      },
+      {
+        "time": "11:21:33",
+        "card": "0"
+      },
+      {
+        "time": "11:21:33",
+        "card": "2"
+      },
+      {
+        "time": "11:21:33",
+        "card": "3"
+      },
+      {
+        "time": "11:21:40",
+        "card": "0"
+      },
+      {
+        "time": "11:21:40",
+        "card": "2"
+      },
+      {
+        "time": "11:21:40",
+        "card": "3"
+      },
+      {
+        "time": "11:21:48",
+        "card": "0"
+      },
+      {
+        "time": "11:21:48",
+        "card": "2"
+      },
+      {
+        "time": "11:21:48",
+        "card": "3"
+      }
+    ],
+    "clean_timing_window": false
+  },
+  "tr_replay2": {
+    "cards": "2,3,4,5",
+    "start_step6": "11:17:31",
+    "end_step90": "11:18:05",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "ds_plain2": {
+    "cards": "4,5,6,7",
+    "start_step6": "11:51:21",
+    "end_step90": "11:51:44",
+    "concurrent_process_observations": [
+      {
+        "time": "11:51:40",
+        "card": "4"
+      },
+      {
+        "time": "11:51:40",
+        "card": "5"
+      },
+      {
+        "time": "11:51:40",
+        "card": "6"
+      },
+      {
+        "time": "11:51:40",
+        "card": "7"
+      }
+    ],
+    "clean_timing_window": false
+  },
+  "tr_plain2": {
+    "cards": "4,5,6,7",
+    "start_step6": "11:57:52",
+    "end_step90": "11:58:17",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "ds_plain3": {
+    "cards": "2,3,4,5",
+    "start_step6": "12:09:37",
+    "end_step90": "12:10:00",
+    "concurrent_process_observations": [
+      {
+        "time": "12:09:39",
+        "card": "2"
+      },
+      {
+        "time": "12:09:39",
+        "card": "3"
+      },
+      {
+        "time": "12:09:47",
+        "card": "2"
+      },
+      {
+        "time": "12:09:47",
+        "card": "3"
+      },
+      {
+        "time": "12:09:55",
+        "card": "2"
+      },
+      {
+        "time": "12:09:55",
+        "card": "3"
+      }
+    ],
+    "clean_timing_window": false,
+    "failed": false
+  },
+  "tr_plain3": {
+    "cards": "4,5,6,7",
+    "start_step6": null,
+    "end_step90": null,
+    "concurrent_process_observations": [],
+    "clean_timing_window": false,
+    "failed": true
+  },
+  "adam_plain1": {
+    "cards": "4,5,6,7",
+    "start_step6": null,
+    "end_step90": null,
+    "concurrent_process_observations": [],
+    "clean_timing_window": false,
+    "failed": true
+  },
+  "paired_adam_ds_tr": {
+    "cards": "0,4,6,7",
+    "start_step6": "14:57:37",
+    "end_step90": "14:58:40",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "tr_probe": {
+    "cards": "0,4,6,7",
+    "start_step6": "15:02:26",
+    "end_step90": "15:02:49",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "adam_retry": {
+    "cards": "1,2,3,4",
+    "start_step6": "15:05:43",
+    "end_step90": "15:06:17",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  },
+  "ds_base": {
+    "cards": "0,4,6,7",
+    "start_step6": "14:50:51",
+    "end_step90": "14:51:13",
+    "concurrent_process_observations": [],
+    "clean_timing_window": true
+  }
+}

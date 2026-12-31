@@ -64,11 +64,16 @@ def main():
     parser.add_argument("--timing", choices=("operator", "parts", "collectives"))
     parser.add_argument("--sinkhorn", action="store_true")
     parser.add_argument("--check-updates", action="store_true", help="Replay the same gradients; omit timings")
+    parser.add_argument("--replay", action="store_true", help="Compare both device outputs and host writes")
     parser.add_argument("--sinkhorn-backend", choices=("ascendc", "tilelang", "triton"), default="ascendc")
     args = parser.parse_args()
     if args.check_updates and not (args.sinkhorn and args.sinkhorn_backend != "tilelang"):
         parser.error("--check-updates requires the fused Sinkhorn run")
-    args.warmup = 10 if args.timing else 2
+    if args.replay:
+        if args.timing or args.check_updates or not args.sinkhorn or args.sinkhorn_backend == "tilelang":
+            parser.error("--replay requires a fused run without timing or other checks")
+        register_experiment_backend("tilelang")
+    args.warmup = 10 if args.steps >= 14 or args.timing else 2
     if args.timing and (args.check_updates or not args.sinkhorn or (args.steps - args.warmup) % 4):
         parser.error("Timed runs require Sinkhorn and complete four-step cycles after ten warmup steps")
     if args.steps <= args.warmup:
@@ -93,7 +98,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.yaml"
         config.write_text(yaml.safe_dump(recipe))
-        trainer = MeasuredTrainer(load_config_from_yaml(config), args)
+        resolved = load_config_from_yaml(config)
+        assert not resolved.model.load_pretrained_weights
+        trainer = MeasuredTrainer(resolved, args)
     try:
         trainer.setup()
         opt = trainer.optimizer
@@ -119,6 +126,7 @@ def main():
         assert all(math.isfinite(r[k]) for r in trainer.records for k in ("loss", "grad_norm"))
         assert len(trainer.row_counts) == args.steps and all(len(rows) == 1 for rows in trainer.row_counts)
         ranks = gather(dict(records=trainer.records, history=trainer.history, rows=trainer.row_counts,
+                            replay_checks=getattr(trainer, "replay_checks", []),
                             calibration=trainer.timer.calibration if args.timing else None,
                             elapsed_ms=trainer.elapsed, allocated=trainer.allocated, weight_bytes=table.weight.nbytes,
                             reserved=trainer.reserved, audit=trainer.audit, local_rows=table.local_rows,
@@ -134,7 +142,12 @@ def main():
                           seed=recipe["run"]["seed"], distributed=recipe["distributed"], recipe=recipe["optimizer"],
                           steps=args.steps, warmup=args.warmup, timing=args.timing, cards=visible_devices(), optimizer=expected,
                           ops=recipe["ops"], hccl_algo=os.getenv("HCCL_ALGO", "default"),
-                          summary=summarize(dict(ranks=ranks), 0), ranks=ranks, passed=True)
+                          summary=None if args.replay else summarize(dict(ranks=ranks), 0),
+                          pretrained_weights=resolved.model.load_pretrained_weights, ranks=ranks, passed=True)
+            if args.replay:
+                report["passed"] = all(len(r["replay_checks"]) == args.steps and
+                                       all(not any(c["errors"].values()) for c in r["replay_checks"])
+                                       for r in ranks)
             if args.check_updates:
                 report.pop("summary")
                 report.pop("ranks")

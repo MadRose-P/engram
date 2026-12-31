@@ -17,6 +17,52 @@ from fsdp_turbo.utils.device import set_accelerator_compatible
 from sinkhorn_update import update
 
 
+def attach_replay(opt):
+    """Compare actual device outputs and CPU writes with a replay of the same packed inputs."""
+    import fsdp_deepseek
+    from fsdp_turbo.models.deepseek.deepseek_v41.engram import sinkhorn_optimizer
+
+    checks, pending = [], []
+    live = sinkhorn_optimizer.sinkhorn_momentum
+
+    def different_rows(left, right):
+        bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[left.element_size()]
+        return int((left.view(bits) != right.view(bits)).any(dim=1).sum())
+
+    def replay(w, m, g, lr, global_rows, group):
+        ref_w = w.view(torch.uint8).clone().view(w.dtype)
+        ref_m = m.clone()
+        ref_keep = fsdp_deepseek.deepseek(ref_w, ref_m, g, lr, global_rows, group)
+        keep = live(w, m, g, lr, global_rows, group)
+        errors = dict(mask=int((ref_keep != keep).sum()), fp8=different_rows(ref_w, w),
+                      fp32=different_rows(ref_m, m))
+        pending.append((ref_keep.cpu(), ref_w.bfloat16().cpu(), ref_m.cpu(), errors))
+        return keep
+
+    def begin(optimizer, args, kwargs):
+        for table, grad in zip(optimizer.tables, kwargs["sparse_gradients"], strict=True):
+            rows = grad.coalesce().indices()[0]
+            before.append((rows, table.weight.detach()[rows]))
+        sinkhorn_optimizer.sinkhorn_momentum = replay
+
+    def compare(optimizer, args, kwargs):
+        sinkhorn_optimizer.sinkhorn_momentum = live
+        for table, (rows, old), (keep, new, moment, errors) in zip(optimizer.tables, before, pending, strict=True):
+            state = optimizer.state[table.weight]
+            expected = torch.where(keep[:, None], new, old)
+            errors.update(host_w=different_rows(expected, table.weight.detach()[rows]),
+                          host_m=different_rows(moment, state["momentum"][rows]))
+            checks.append(dict(step=state["step"], layer=table.layer_id, rows=len(rows),
+                               kept=int(keep.sum()), errors=errors))
+        pending.clear()
+        before.clear()
+
+    before = []
+    opt.sparse_optimizer.register_step_pre_hook(begin)
+    opt.sparse_optimizer.register_step_post_hook(compare)
+    return checks
+
+
 def attach_shadow(opt):
     """Use official kernels on present rows and check previously visited rows stay frozen."""
     checks = []

@@ -64,9 +64,12 @@ class MeasuredTrainer(DeepseekV41Trainer):
         if getattr(self.args, "shadow", False):
             from verify_host_sinkhorn_update import attach_shadow
             self.shadow_checks = attach_shadow(opt)
+        if getattr(self.args, "replay", False):
+            from verify_host_sinkhorn_update import attach_replay
+            self.replay_checks = attach_replay(opt)
         if getattr(self.args, "paired", False):
             from paired_sinkhorn_training import attach_pairs
-            self.pairs = attach_pairs(opt)
+            self.pairs = attach_pairs(opt, self.args.recipe["optimizer"] if self.args.compare_adam else None)
         if getattr(self.args, "timing", None):
             from sinkhorn_training_timer import TrainingTimer
             self.timer = TrainingTimer(opt.sparse_optimizer, self.args.timing, self.args.steps)
@@ -156,7 +159,11 @@ def main():
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
     p.add_argument("--paired", action="store_true", help="Compare three host optimizers; step timings invalid")
-    p.add_argument("--timing", choices=("operator", "parts"), help="Alternate unmarked and timed training steps")
+    p.add_argument("--compare-adam", action="store_true",
+                   help="Replay each gradient with ActiveRowAdam, DeepSeek and fused updates; step timings invalid")
+    p.add_argument("--replay", action="store_true", help="Check live device and host outputs on the same packed rows")
+    p.add_argument("--timing", choices=("operator", "parts", "collectives", "probe"),
+                   help="Alternate unmarked and timed training steps")
     p.add_argument("--vp", type=int, choices=(2, 4), default=4)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--length", type=int, default=128)
@@ -169,6 +176,17 @@ def main():
                    help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
     p.set_defaults(seed=1541, rows=3_000_000, warmup=6, batch=4, length=128)
     args = p.parse_args(sys.argv[2:])
+    if args.timing == "probe" and args.sinkhorn_backend != "triton":
+        p.error("--timing probe instruments the fused preparation and writeback kernels")
+    if args.compare_adam:
+        if args.paired or (args.steps - args.warmup) % 12:
+            p.error("--compare-adam replaces --paired and requires complete 12-step cycles")
+        args.paired = True
+    if args.replay and (not args.sinkhorn or args.sinkhorn_backend == "tilelang"
+                        or args.shadow or args.paired or args.timing):
+        p.error("--replay requires a standalone fused training run without timings")
+    if args.replay:
+        register_experiment_backend("tilelang")
     if args.timing and (not args.sinkhorn or args.paired or args.shadow or (args.steps - args.warmup) % 4):
         p.error("--timing requires a standalone Sinkhorn run with complete four-step cycles after warmup")
     if args.shadow and (not args.sinkhorn or args.sinkhorn_backend == "tilelang"):
@@ -176,7 +194,7 @@ def main():
     if args.paired:
         if args.shadow or not args.sinkhorn or args.sinkhorn_backend != "triton":
             p.error("--paired requires a Triton run without --shadow")
-        for backend in ("tilelang", "ascendc"):
+        for backend in (("tilelang",) if args.compare_adam else ("tilelang", "ascendc")):
             register_experiment_backend(backend)
     if args.steps <= args.warmup:
         p.error("Expected at least one measured step")
@@ -199,8 +217,11 @@ def main():
                 raise RuntimeError("Unexpected VP placement")
         spans = [initialize_table(t, args.checkpoint, layer, source_start=t.row_start) for t, layer in zip(opt.tables, (1, 14), strict=True)]
         initial = [digest(t.weight) for t in opt.tables]
+        if args.timing:
+            trainer.timer.anchor()
         trainer.train()
         if args.timing:
+            trainer.timer.anchor()
             trainer.timer.close(opt.sparse_optimizer)
             for record, timings in zip(trainer.records, trainer.timer.results()[args.warmup:], strict=True):
                 record["markers"] = timings
@@ -225,6 +246,8 @@ def main():
             raise RuntimeError("Missing or nonfinite measurements")
         ranks = gather(dict(records=trainer.records, elapsed_ms=trainer.elapsed, allocated=trainer.allocated,
                             history=trainer.history, row_counts=trainer.row_counts,
+                            calibration=trainer.timer.calibration if args.timing else None,
+                            replay_checks=getattr(trainer, "replay_checks", []),
                             shadow_checks=getattr(trainer, "shadow_checks", []),
                             pairs=getattr(trainer, "pairs", []),
                             reserved=trainer.reserved, tables=checks, source_ranges=spans, audit=trainer.audit,
@@ -235,7 +258,7 @@ def main():
                 assert len(peers) == 2 and all(x["tables"] == r["tables"] for x in peers)
                 assert all(x["row_counts"] == r["row_counts"] for x in peers)
         if not dist.get_rank():
-            summary = None if args.shadow or args.paired else summarize(dict(ranks=ranks), 0)
+            summary = None if args.shadow or args.paired or args.replay else summarize(dict(ranks=ranks), 0)
             source = root / "fsdp_turbo/models/deepseek/deepseek_v41/engram/sinkhorn_optimizer.py"
             report = dict(commit=commit, a5_yaml_sha256=args.yaml_hash, seed=args.seed, depth=6,
                           sinkhorn_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None,
