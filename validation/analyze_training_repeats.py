@@ -3,7 +3,7 @@ from collections import defaultdict
 from itertools import combinations
 import json
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 ROOT = Path(__file__).with_name("review-20270104")
 
@@ -45,6 +45,21 @@ def split_mean(run):
     return table, other
 
 
+def report_ptb(runs):
+    """Compare all same-card repetitions; the unit of replication is an entire run."""
+    names = ("ds", "tr")
+    rounds = sorted(rep for key, rep in runs if key == "ds" and ("tr", rep) in runs)
+    for key in names:
+        values = [runs[key, rep]["validation"]["loss"] for rep in rounds]
+        if len(values) < 2:
+            continue
+        print(key, "validation range", min(values), max(values), "median", median(values))
+        print(key, "within-backend peak training differences", [
+            difference(runs[key, x], runs[key, y])["maximum"] for x, y in combinations(rounds, 2)])
+    print("matched tr minus ds validation", [
+        runs["tr", rep]["validation"]["loss"] - runs["ds", rep]["validation"]["loss"] for rep in rounds])
+
+
 def main():
     groups = defaultdict(dict)
     for p in sorted(ROOT.glob("n*/*.json")):
@@ -56,6 +71,8 @@ def main():
         groups[p.parent.name, data["cards"], mode, length, batch, vp][name, rep] = data
     for group, runs in groups.items():
         print(group)
+        if group[2] == "ptbeval":
+            report_ptb(runs)
         for (name, rep), run in runs.items():
             hist = run["ranks"][0]["history"]
             print(name, rep, "mean table + other, first norm, clips, final loss, validation loss:",
