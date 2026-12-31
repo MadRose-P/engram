@@ -120,6 +120,28 @@ class PTBTrainer(MeasuredTrainer):
         data = [{"input_ids": ids, "labels": ids} for ids, _ in train]
         return torch.utils.data.DataLoader(data, batch_size=None, num_workers=0)
 
+    @torch.no_grad()
+    def validate_ptb(self):
+        """Score unseen text after the timed training window, with no updates."""
+        self.model.eval()
+        valid = corpus(self.args.ptb)[1]["valid"]
+        losses = []
+        count = 0
+        for ids, mask in batches(valid, self.args.batch, self.args.length, torch.device("cpu")):
+            labels = ids.clone()
+            labels[:, 1:].masked_fill_(~mask, -100)
+            batch = self.prepare_batch({"input_ids": ids, "labels": labels})
+            loss = self.model(**batch).loss.detach().float()
+            n = int(mask.sum())
+            losses.append(loss * n)
+            count += n
+        totals = torch.stack((torch.stack(losses).sum(), loss.new_tensor(count)))
+        dist.all_reduce(totals)
+        total, count = totals.tolist()
+        assert count == len(valid) - 1 and math.isfinite(total)
+        return dict(split="valid", sha256=digest(valid), targets=int(count),
+                    loss=total / count, perplexity=math.exp(total / count))
+
 
 def load_recipe(args, root):
     src = root / "examples/deepseek_v41/config_A5.yaml"
@@ -156,6 +178,7 @@ def load_recipe(args, root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ptb", type=Path, required=True)
+    p.add_argument("--eval-ptb", action="store_true", help="Score the full PTB validation split after training")
     p.add_argument("--sinkhorn", action="store_true")
     p.add_argument("--shadow", action="store_true", help="Verify every update against TileLang; timings invalid")
     p.add_argument("--paired", action="store_true", help="Compare three host optimizers; step timings invalid")
@@ -176,6 +199,8 @@ def main():
                    help="Keep the original PTB shape and use eager MLA; not the A5 attention baseline")
     p.set_defaults(seed=1541, rows=3_000_000, warmup=6, batch=4, length=128)
     args = p.parse_args(sys.argv[2:])
+    if args.eval_ptb and (args.input != "ptb" or args.timing or args.replay or args.shadow or args.paired):
+        p.error("--eval-ptb requires plain PTB training")
     if args.timing == "probe" and args.sinkhorn_backend != "triton":
         p.error("--timing probe instruments the fused preparation and writeback kernels")
     if args.compare_adam:
@@ -220,6 +245,7 @@ def main():
         if args.timing:
             trainer.timer.anchor()
         trainer.train()
+        validation = trainer.validate_ptb() if args.eval_ptb else None
         if args.timing:
             trainer.timer.anchor()
             trainer.timer.close(opt.sparse_optimizer)
@@ -277,6 +303,12 @@ def main():
                           ops=args.recipe["ops"], distributed=args.recipe["distributed"],
                           recipe=args.recipe["optimizer"], storage=args.recipe["model"]["engram_storage_backend"],
                           timing=args.timing, summary=summary, ranks=ranks, passed=True)
+            if validation is not None:
+                report["validation"] = validation
+            if args.replay:
+                report["passed"] = all(len(r["replay_checks"]) == args.steps * len(opt.tables) and
+                                       all(not any(c["errors"].values()) for c in r["replay_checks"])
+                                       for r in ranks)
         # Release mappings while the pinned tensors and their process groups
         # still exist. Nothing after train() contributes to the timing window.
         torch.accelerator.synchronize()

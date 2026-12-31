@@ -1,10 +1,11 @@
 """Recompute the serial-offload measurements, retaining any numerical counterexamples."""
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
 from statistics import mean, median
 
-from verify_triton_training import BACKENDS, differences, metrics
+from verify_triton_training import BACKENDS, losses, metrics
 from verify_fsdp_a5_8p import verify as verify_eight
 
 ROOT = Path(__file__).with_name("review-20270104")
@@ -48,12 +49,12 @@ def main():
             assert all(not c["weight_mismatches"] and not c["momentum_mismatches"] for c in checks)
             print(path.stem, len(checks), "host checks")
             continue
-        if mode == "diag":
+        if mode in ("diag", "ordered", "residual"):
             for r in data["ranks"]:
                 for d in r:
                     print(path.stem, d["weight"], d["momentum"], d["keep"], d["examples"][:1])
             continue
-        if mode == "scan":
+        if mode in ("scan", "range", "precise", "refined"):
             sweep(data)
             continue
         if mode == "mesh":
@@ -62,11 +63,31 @@ def main():
         assert data["steps"] == int(length) and data["commit"].startswith("1826a7c")
         assert data["ops"].get("sinkhorn_momentum") == BACKENDS[name]
         if vp == "8":
-            verify_eight(path)
+            verify_eight(path, retain_exceptions=True)
         else:
             assert data["vp"] == int(vp) and data["batch"] == int(batch)
-            if data["summary"] is not None:
+            if mode == "ptbreplay":
+                assert data["summary"] is None and len(data["ranks"]) == 4
+                checks = []
+                for r in data["ranks"]:
+                    expected = [(i, layer, n) for i, row in enumerate(r["row_counts"], 1)
+                                for layer, n in zip(data["layers"], row, strict=True)]
+                    assert [(c["step"], c["layer"], c["rows"]) for c in r["replay_checks"]] == expected
+                    assert len(expected) == 2 * int(length)
+                    checks.extend(r["replay_checks"])
+                assert all(0 <= c["kept"] <= c["rows"] for c in checks)
+                assert all(set(c["errors"]) == {"mask", "fp8", "fp32", "host_w", "host_m"} for c in checks)
+                failures = [c for c in checks if any(c["errors"].values())]
+                assert data["passed"] == (not failures)
+                print(path.stem, len(checks), "checks", sum(c["rows"] for c in checks),
+                      "rows", sum(c["kept"] for c in checks), "kept", "exceptions", failures[:2])
+            elif data["summary"] is not None:
                 print(path.stem, [round(x, 4) for x in metrics(data)])
+            if mode == "ptbeval":
+                v = data["validation"]
+                assert v["split"] == "valid" and v["targets"] > 0 and data["input_kind"] == "ptb"
+                assert math.isclose(v["perplexity"], math.exp(v["loss"]))
+                print("held out", path.stem, v)
         groups[path.parent.name, mode, length, batch, vp, rep][name] = data
     for group, runs in groups.items():
         ref = runs.get("ds", next(iter(runs.values())))
@@ -78,7 +99,10 @@ def main():
                 assert a.get("row_counts", a.get("rows")) == b.get("row_counts", b.get("rows"))
                 assert [t["initial"] for t in a.get("tables", [])] == [t["initial"] for t in b.get("tables", [])]
             if key != "ds" and "ds" in runs:
-                delta = differences(ref, data)
+                if mode == "ptbeval":
+                    for field in ("sha256", "targets"):
+                        assert data["validation"][field] == ref["validation"][field]
+                delta = [abs(x-y) for x, y in zip(losses(ref), losses(data), strict=True)]
                 print(group, key, "max/step/last/mean", max(delta), delta.index(max(delta))+1, delta[-1], mean(delta))
 
 

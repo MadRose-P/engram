@@ -6,12 +6,13 @@ from pathlib import Path
 from statistics import median
 
 
-def verify(path):
+def verify(path, *, retain_exceptions=False):
     run = json.loads(path.read_text())
     ranks = run["ranks"]
     steps = run["steps"]
     measured = steps - run["warmup"]
-    assert run["passed"] and len(ranks) == 8 and measured > 0
+    assert len(ranks) == 8 and measured > 0
+    assert run["passed"] or (retain_exceptions and run["summary"] is None)
     assert run["warmup"] == (10 if run.get("timing") or
                              (steps >= 14 and "pretrained_weights" in run) else 2)
     assert run.get("pretrained_weights", False) is False
@@ -44,10 +45,13 @@ def verify(path):
             for i, check in enumerate(rank["replay_checks"]):
                 assert check["step"] == i + 1 and check["rows"] == rank["rows"][i][0]
                 assert 0 <= check["kept"] <= check["rows"]
-                assert check["errors"] == dict(mask=0, fp8=0, fp32=0, host_w=0, host_m=0)
+                assert set(check["errors"]) == {"mask", "fp8", "fp32", "host_w", "host_m"}
+                assert all(0 <= value <= check["rows"] for value in check["errors"].values())
                 checks.append(check)
+        failures = [check for check in checks if any(check["errors"].values())]
+        assert run["passed"] == (not failures)
         print(path.name, "checks", len(checks), "rows", sum(c["rows"] for c in checks),
-              "kept", sum(c["kept"] for c in checks))
+              "kept", sum(c["kept"] for c in checks), "failed checks", len(failures), failures[:2])
         return run
     assert math.isclose(result["mean_ms"], max(r["elapsed_ms"] for r in ranks) / measured)
     for key in ("allocated", "reserved"):
