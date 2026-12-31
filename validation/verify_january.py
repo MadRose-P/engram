@@ -49,10 +49,15 @@ def main():
             assert all(not c["weight_mismatches"] and not c["momentum_mismatches"] for c in checks)
             print(path.stem, len(checks), "host checks")
             continue
-        if mode in ("diag", "ordered", "residual"):
-            for r in data["ranks"]:
-                for d in r:
-                    print(path.stem, d["weight"], d["momentum"], d["keep"], d["examples"][:1])
+        if mode in ("diag", "ordered", "residual", "rounded"):
+            assert len(data["ranks"]) == 4
+            for rank in data["ranks"]:
+                case, = rank
+                assert case["n"] == 524288 and case["seed"] == 1541
+                assert case["inspect_vs_production"] == 0
+                print(path.stem, "different elements (lengths, r1, direction, W, M, mask):",
+                      case["stages"]["lengths"]["count"], case["stages"]["r1"]["count"],
+                      case["direction"]["count"], case["weight"], case["momentum"]["count"], case["keep"])
             continue
         if mode in ("scan", "range", "precise", "refined"):
             sweep(data)
