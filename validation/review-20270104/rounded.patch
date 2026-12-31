@@ -1,0 +1,50 @@
+--- a/fsdp_turbo/ops/sinkhorn_momentum/sinkhorn_momentum_triton.py
++++ b/fsdp_turbo/ops/sinkhorn_momentum/sinkhorn_momentum_triton.py
+@@ -24,6 +24,20 @@
+ 
+ 
+ @triton.jit
++def _divide(num: tl.constexpr, den, TILE: tl.constexpr):
++    return tl.div_rn(tl.full((TILE,), num, tl.float32), den)
++
++
++@triton.jit
++def _length(x, TILE: tl.constexpr):
++    sq = x * x
++    a = extension.extract_slice(sq, [0, 0], [TILE, 64], [1, 1])
++    b = extension.extract_slice(sq, [0, 64], [TILE, 64], [1, 1])
++    c = extension.extract_slice(sq, [0, 128], [TILE, 64], [1, 1])
++    d = extension.extract_slice(sq, [0, 192], [TILE, 64], [1, 1])
++    return tl.sqrt(tl.sum((a+c)+(b+d),1))
++
++@triton.jit
+ def _candidate(grad, momentum, offsets, valid, UPDATE: tl.constexpr):
+     g = tl.load(grad + offsets, valid, 0.0).to(tl.float32) * 0.05
+     m = tl.load(momentum + offsets, valid, 0.0)
+@@ -38,7 +52,7 @@
+     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+     offsets = row[:, None].to(tl.int64) * 256 + tl.arange(0, 256)[None, :]
+     base = _candidate(grad, momentum, offsets, row[:, None] < count, True)
+-    tl.store(lengths + row, tl.sqrt(tl.sum(base * base, 1)), row < count)
++    tl.store(lengths + row, _length(base, TILE), row < count)
+ 
+ 
+ @triton.jit
+@@ -57,7 +71,7 @@
+             base = _candidate(grad, momentum, offsets, valid[:, None], False)
+             r = tl.load(rows + row, valid, 0.0)
+             x = base * r[:, None] * scale[None, :]
+-            inv = 1.0 / (tl.sqrt(tl.sum(x * x, 1)) + 1.e-20)
++            inv = _divide(1.0, _length(x, TILE) + 1.e-20, TILE)
+             tl.store(rows + row, r * inv, valid)
+             y = x * inv[:, None]
+             # A tree reduction here changes FP32 rounding and can flip FP8 writes.
+@@ -85,7 +99,7 @@
+     offsets = row[:, None].to(tl.int64) * 256 + col[None, :]
+     base = _candidate(grad, momentum, offsets, valid[:, None], False)
+     x = base * tl.load(rows + row, valid, 0.0)[:, None] * tl.load(cols + col)[None, :]
+-    direction = x * (16.0 / (tl.sqrt(tl.sum(x * x, 1)) + 1.e-20))[:, None]
++    direction = x * (_divide(16.0, _length(x, TILE) + 1.e-20, TILE))[:, None]
+     old = tl.load(weight + offsets, valid[:, None], 0.0).to(tl.float32)
+     updated = tl.fma(direction, -step, old)
+     tl.store(weight + offsets, tl.clamp(updated, -448.0, 448.0), valid[:, None])

@@ -7,7 +7,7 @@ from statistics import median, mean
 from verify_fsdp_a5_8p import verify
 from verify_training_timing import overhead
 
-NAMES = {"tilelang": "DeepSeek 版本", "triton": "双融合 · Triton", "ascendc": "双融合 · Ascend C"}
+NAMES = {"tilelang": "DeepSeek 版本", "triton": "双融合", "ascendc": "双融合外置版"}
 MODES = {"operator": "只测算子", "parts": "细分卸载", "collectives": "六次求和"}
 
 
@@ -50,7 +50,10 @@ def analyze(run, csv_path):
                 rows.append(fields + [""] * 6)
                 continue
             assert [r["count"] for r in m["reductions"]] == [1] + [256] * 5
+            last = m["op_start_ns"]
             for i, event in enumerate(m["reductions"]):
+                assert last <= event["arrival_ns"] <= event["done_ns"] <= m["op_end_ns"]
+                last = event["done_ns"]
                 arrivals = [other["reductions"][i]["arrival_ns"] for other in markers]
                 wait = (max(arrivals) - event["arrival_ns"]) / 1e6
                 if rank == 0:

@@ -1,6 +1,6 @@
 # 串行卸载实测记录
 
-在仓库根目录运行 `python3 -B validation/verify_january.py`。文件名依次为后端、任务、步数、每卡 batch、VP 组大小、轮次。ds 是 DeepSeek 版本，tr 是双融合主推版，ac 是双融合外置版，adam 是主仓 ActiveRowAdam。训练均使用 FSDPTurbo 1826a7c，沿用 A5 原有主机卸载、全局裁剪和表间串行更新。
+在仓库根目录运行 `python3 -B validation/verify_january.py` 核对记录，运行 `python3 -B validation/analyze_training_repeats.py` 对照同机、同卡组的独立训练及验证集。校验记录完整性不代表数值差异为零；带差异的扫描和回放保留 passed=false。文件名依次为后端、任务、步数、每卡 batch、VP 组大小、轮次。ds 是 DeepSeek 版本，tr 是双融合主推版，ac 是双融合外置版，adam 是主仓 ActiveRowAdam。训练均使用 FSDPTurbo 1826a7c，沿用 A5 原有主机卸载、全局裁剪和表间串行更新。
 
 - n6 的 plain 轮次 c、d：四卡六层双表，每表 12,001,280 行，卡组 1、2、3、4。c 按 ds → tr → adam → ac；d 反序。e 用 0、2、3、4 号卡，同轮四版同组。各跑 90 步，预热 6 步。输入和两表初值摘要与此前四卡实验一致。
 - n11 的 ptb：每步每卡 4 条 PTB 文本，序列长 128，连续 420 步。首轮前三版完成，剩余租期不足，第四版未启动。训练 loss 不等于验证集 loss。
@@ -9,7 +9,7 @@
 - diag：单独复现 524,288 行档的 FP8 差异。检查中间量以及替换为 DeepSeek 的行列系数后的写回结果。ds_fma32 是由设备方向和旧权重在 CPU 模拟单次舍入得到的值。不是直接导出硬件寄存器。
 
 - range：用第二个种子 2847，在 2,048～80,000 行之间细测。设备和主机均测 24 次。ptbreplay：将 PTB 训练的同一份梯度交给两版重算，逐卡检查两层表的设备结果及主机写回；不作性能基准。ptbeval：训练结束后，在不更新参数的前提下用 PTB valid 文本算下一词交叉熵，最后一个批次只统计有效目标。
-- ordered / residual：同一反例的两个独立补丁，都基于 FSDPTurbo 1826a7c，不能叠加。前者对齐每行 256 个数的求和顺序，后者在此基础上再校正除法。precise 为 residual 的独立负载测试，a 和 scan 配置相同，b 更换种子并抽查八档。原始代码不含这些改动。要复测，先在独立的 FSDPTurbo 检出目录里执行 `git apply <补丁文件绝对路径>`，随后按原方式运行 `benchmark_sparse_crossover.py`。如需导出方向，诊断脚本的 `_inspect` 也要使用对应版本的行长度及除法，否则仅生产输出可以对照。
+- ordered / residual：同一反例的两个独立补丁，都基于 FSDPTurbo 1826a7c，不能叠加。前者对齐每行 256 个数的求和顺序，后者在此基础上再校正除法。precise 为 residual 的独立负载测试，a 和 scan 配置相同，b 更换种子并抽查八档。原始代码不含这些改动。要复测，先在独立的 FSDPTurbo 检出目录里执行 `git apply <补丁文件绝对路径>`，随后按原方式运行 `benchmark_sparse_crossover.py`。rounded / refined 为第三个独立补丁 rounded.patch 的中间量对照及五档扫描，使用后端提供的 div_rn；refined 的主机写回有差异。三个补丁不要叠加。如需导出方向，诊断脚本的 `_inspect` 也要使用对应版本的行长度及除法，否则仅生产输出可以对照。
 - 八卡文件的 batch 字段用 0 表示沿用 A5 示例配置，并非空批。mesh 是起训前的通信自检。plain 是无设备标记的完整训练；operator 只标记设备调用；collectives 标记六次跨卡求和；parts 拆分主机取行、搬入、设备调用、回传和主机写回；replay 对同一份梯度重算两版，不能计时。每份记录单独校验，未产出文件的任务不计入结论。
 
 使用 `npu-run submit` 的公共机和 `npu-lock run` 的团队机分别运行。不同机器的绝对时间不直接作加速比。输入、私人环境和原始进程日志不上传。
