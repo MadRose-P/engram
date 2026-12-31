@@ -1,5 +1,6 @@
 """Regenerate the VP8 handoff from completed runs. No NPU, weights or network required."""
 from collections import Counter
+import json
 from itertools import combinations
 from statistics import mean
 
@@ -98,6 +99,29 @@ def review(folder):
     (folder / "vp8.md").write_text("\n".join(lines) + "\n")
 
 
+def compare_inputs():
+    paths = sorted(ROOT.glob("n*/*-replay-90-0-8-*.json"))
+    if len(paths) < 2:
+        return
+    lines = ["# 第一次表更新前的输入", "",
+             "同一进程编号逐一比较。列中是两次独立训练里摘要不同的分片数（共 8 片），"
+             "并非误差大小。FP32 梯度已做全局裁剪，BF16 梯度取自实际送入设备核的张量。"
+             "这里不比较不同机器之间的耗时。", "",
+             "| 独立训练 | 命中行号 | 命中行的旧权重 | FP32 梯度 | BF16 梯度 |",
+             "|---|---:|---:|---:|---:|"]
+    for pa, pb in combinations(paths, 2):
+        a, b = (json.loads(p.read_bytes()) for p in (pa, pb))
+        difference(a, b)
+        pairs = [(x["replay_checks"][0]["first_inputs"], y["replay_checks"][0]["first_inputs"])
+                 for x, y in zip(a["ranks"], b["ranks"], strict=True)]
+        counts = [sum(x[k] != y[k] for x, y in pairs) for k in ("rows", "weight", "grad", "packed_grad")]
+        label = " 和 ".join(f"[{p.parent.name} {p.stem.split('-')[0]}]({p.relative_to(ROOT)})"
+                           for p in (pa, pb))
+        lines.append(f"| {label} | " + " | ".join(map(str, counts)) + " |")
+    (ROOT / "first_inputs.md").write_text("\n".join(lines) + "\n")
+
+
 if __name__ == "__main__":
     for directory in sorted(ROOT.glob("n*")):
         review(directory)
+    compare_inputs()

@@ -1,6 +1,7 @@
 """Check sparse row updates against DeepSeek TileLang, including absent rows and restart."""
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,11 +26,17 @@ def attach_replay(opt):
     checks, pending = [], []
     live = sinkhorn_optimizer.sinkhorn_momentum
 
+    def digest(tensor):
+        data = tensor.detach().contiguous().view(torch.uint8).cpu().numpy()
+        return hashlib.sha256(memoryview(data)).hexdigest()
+
     def different_rows(left, right):
         bits = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[left.element_size()]
         return int((left.view(bits) != right.view(bits)).any(dim=1).sum())
 
     def replay(w, m, g, lr, global_rows, group):
+        if not checks:
+            before[len(pending)][2]["packed_grad"] = digest(g)
         ref_w = w.view(torch.uint8).clone().view(w.dtype)
         ref_m = m.clone()
         ref_keep = fsdp_deepseek.deepseek(ref_w, ref_m, g, lr, global_rows, group)
@@ -41,19 +48,26 @@ def attach_replay(opt):
 
     def begin(optimizer, args, kwargs):
         for table, grad in zip(optimizer.tables, kwargs["sparse_gradients"], strict=True):
-            rows = grad.coalesce().indices()[0]
-            before.append((rows, table.weight.detach()[rows]))
+            coalesced = grad.coalesce()
+            rows = coalesced.indices()[0]
+            old = table.weight.detach()[rows]
+            inputs = {}
+            if not checks:
+                inputs = dict(rows=digest(rows), weight=digest(old), grad=digest(coalesced.values()))
+            before.append((rows, old, inputs))
         sinkhorn_optimizer.sinkhorn_momentum = replay
 
     def compare(optimizer, args, kwargs):
         sinkhorn_optimizer.sinkhorn_momentum = live
-        for table, (rows, old), (keep, new, moment, errors) in zip(optimizer.tables, before, pending, strict=True):
+        for table, (rows, old, inputs), (keep, new, moment, errors) in zip(optimizer.tables, before, pending, strict=True):
             state = optimizer.state[table.weight]
             expected = torch.where(keep[:, None], new, old)
             errors.update(host_w=different_rows(expected, table.weight.detach()[rows]),
                           host_m=different_rows(moment, state["momentum"][rows]))
             checks.append(dict(step=state["step"], layer=table.layer_id, rows=len(rows),
                                kept=int(keep.sum()), errors=errors))
+            if inputs:
+                checks[-1]["first_inputs"] = inputs
         pending.clear()
         before.clear()
 
