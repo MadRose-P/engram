@@ -1,5 +1,7 @@
 # Engram · SinkhornMomentum
 
+**2026-12-31 · [八卡十层：夜间实测与未完成项](SINKHORN_RFC_HANDOFF.md#八卡十层夜间实测与未完成项)**：九组中完成两组，DeepSeek 和双融合 Triton 各训练 90 步。完整均步 918.22 / 904.88 ms。逐卡完成时刻已记录，六次求和只有一个预热样本。[八卡数据和逐卡表格](validation/review-20261231-vp8/)
+
 **2026-12-30 晚 · [四卡训练内的算子时间和卸载分段](SINKHORN_RFC_HANDOFF.md#四卡训练内的算子时间和卸载分段)**：每卡每表约 7.13 万行，轻量计时的两表设备调用合计中位数为 DeepSeek 19.27 ms、双融合 Triton 14.39 ms、双融合 Ascend C 11.53 ms。含六次求和及等待（每张表），不能直接当作本地核加速比。[指标边界图](SINKHORN_FUSED_IMPLEMENTATION.md#框架侧改了哪些地方) · [逐卡记录](validation/review-20261230-timing/)
 
 **2026-12-30 下午 · [四卡单表更新与训练复测](SINKHORN_RFC_HANDOFF.md#四卡单表更新与训练复测)**：框架版双融合改为 64 行归一化，八档单表设备更新中位耗时降低 10.9%～39.0%。实际训练里设备调用有优势，计入卸载后还没有稳定的整步提速。[执行图](SINKHORN_FUSED_IMPLEMENTATION.md#框架侧改了哪些地方) · [复测数据和补丁](validation/review-20261230-single/)
