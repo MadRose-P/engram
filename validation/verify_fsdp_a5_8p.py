@@ -12,7 +12,9 @@ def verify(path):
     steps = run["steps"]
     measured = steps - run["warmup"]
     assert run["passed"] and len(ranks) == 8 and measured > 0
-    assert run["warmup"] == (10 if run.get("timing") else 2)
+    assert run["warmup"] == (10 if run.get("timing") or
+                             (steps >= 14 and "pretrained_weights" in run) else 2)
+    assert run.get("pretrained_weights", False) is False
     assert run["model_args"]["n_layers"] == 10 and run["model_args"]["engram_num_embeddings"] == [384006168]
     assert all(run["distributed"][p + "_parallel_size"] == 8 for p in ("fully_shard", "expert", "vocab"))
     assert run["recipe"]["clip_grad"] == 1.0
@@ -35,6 +37,18 @@ def verify(path):
                 assert 0 < row["table_ms"] <= row["step_ms"]
         assert math.isclose(sum(row["step_ms"] for row in rank["records"]), rank["elapsed_ms"])
     result = run["summary"]
+    if result is None:
+        checks = []
+        for rank in ranks:
+            assert len(rank["replay_checks"]) == steps
+            for i, check in enumerate(rank["replay_checks"]):
+                assert check["step"] == i + 1 and check["rows"] == rank["rows"][i][0]
+                assert 0 <= check["kept"] <= check["rows"]
+                assert check["errors"] == dict(mask=0, fp8=0, fp32=0, host_w=0, host_m=0)
+                checks.append(check)
+        print(path.name, "checks", len(checks), "rows", sum(c["rows"] for c in checks),
+              "kept", sum(c["kept"] for c in checks))
+        return run
     assert math.isclose(result["mean_ms"], max(r["elapsed_ms"] for r in ranks) / measured)
     for key in ("allocated", "reserved"):
         assert result[key + "_gb"] == max(row[key] for r in ranks for row in r["records"]) / 1e9

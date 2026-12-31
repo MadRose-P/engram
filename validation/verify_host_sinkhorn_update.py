@@ -106,6 +106,7 @@ def attach_shadow(opt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--backend", choices=("triton", "ascendc"), default="ascendc")
     parser.add_argument("--cpu", action="store_true", help="Use Gloo and the eager reference without an NPU")
     args = parser.parse_args()
     backend = "gloo" if args.cpu else set_accelerator_compatible()
@@ -115,7 +116,7 @@ def main():
     try:
         rank, world = dist.get_rank(), dist.get_world_size()
         torch.manual_seed(42 + rank)
-        set_ops_backend_config({"sinkhorn_momentum": "eager" if args.cpu else "ascendc"})
+        set_ops_backend_config({"sinkhorn_momentum": "eager" if args.cpu else args.backend})
         device = torch.device("cpu") if args.cpu else torch.accelerator.current_accelerator()
         mesh = SimpleNamespace(device_type=device.type, get_group=lambda: dist.group.WORLD)
         results = []
